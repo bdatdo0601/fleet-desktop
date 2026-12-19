@@ -47,8 +47,29 @@ func TestHealthzStatusLeaseReloadAndNoVNCAsset(t *testing.T) {
 
 	idxRec := httptest.NewRecorder()
 	srv.ServeHTTP(idxRec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if idxRec.Code != http.StatusOK || !strings.Contains(idxRec.Body.String(), "/novnc/core/rfb.js") {
-		t.Fatalf("index unexpected: %d", idxRec.Code)
+	idxBody := idxRec.Body.String()
+	for _, want := range []string{
+		"/novnc/core/rfb.js",
+		"/novnc/core/input/keysym.js",
+		"/novnc/core/input/keysymdef.js",
+		`id="kb-input"`,
+		`id="btn-kb"`,
+		`id="btn-osk"`,
+		`id="keybar"`,
+		`id="osk"`,
+		"100dvh",
+	} {
+		if idxRec.Code != http.StatusOK || !strings.Contains(idxBody, want) {
+			t.Fatalf("index missing %q (status %d)", want, idxRec.Code)
+		}
+	}
+
+	for _, asset := range []string{"/novnc/core/input/keysym.js", "/novnc/core/input/keysymdef.js"} {
+		aRec := httptest.NewRecorder()
+		srv.ServeHTTP(aRec, httptest.NewRequest(http.MethodGet, asset, nil))
+		if aRec.Code != http.StatusOK {
+			t.Fatalf("novnc asset %s status = %d", asset, aRec.Code)
+		}
 	}
 
 	tkRec := httptest.NewRecorder()

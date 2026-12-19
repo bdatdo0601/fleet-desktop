@@ -12,7 +12,7 @@ Environment=DISPLAY=:1
 Environment=NO_AT_BRIDGE=0
 Environment=GTK_MODULES=gail:atk-bridge
 Environment=ACCESSIBILITY_ENABLED=1
-ExecStart=/usr/bin/dbus-run-session -- /bin/sh -c '/usr/libexec/at-spi-bus-launcher --launch-immediately & tint2 & exec openbox-session'
+ExecStart=/usr/bin/dbus-run-session -- /bin/sh -c 'if command -v xsetroot >/dev/null 2>&1; then xsetroot -solid "#1e222a"; fi; /usr/libexec/at-spi-bus-launcher --launch-immediately & tint2 & exec openbox-session'
 Restart=always
 RestartSec=2
 

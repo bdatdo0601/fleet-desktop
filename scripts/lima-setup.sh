@@ -25,7 +25,7 @@ if [[ -z "${WORKER_TOKEN}" ]]; then
   exit 1
 fi
 
-if ! limactl disk ls --format '{{.Name}}' 2>/dev/null | grep -Fxq "${DISK_NAME}"; then
+if ! limactl disk ls --json 2>/dev/null | grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"${DISK_NAME}\""; then
   echo "Creating persistent Lima disk: ${DISK_NAME} (${DISK_SIZE})"
   limactl disk create "${DISK_NAME}" --size "${DISK_SIZE}"
 fi

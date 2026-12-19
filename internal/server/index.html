@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Fleet Desktop</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; height: 100dvh; max-height: 100dvh;
+      overflow: hidden; background: #0f1115; color: #e6e8ee;
+    }
+    body { display: flex; flex-direction: column; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem;
+      padding: 0.45rem 0.65rem; background: #171a21; border-bottom: 1px solid #2b303c;
+      font-size: 0.82rem; flex: 0 0 auto;
+    }
+    .bar-row { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+    #controls { display: contents; }
+    .pill {
+      padding: 0.18rem 0.5rem; border-radius: 999px; font-weight: 600;
+      background: #2b303c; color: #c7ccd8; white-space: nowrap; font-size: 0.76rem;
+    }
+    .pill.ok { background: #164e34; color: #6ee7b7; }
+    .pill.human { background: #5c3d11; color: #fcd34d; }
+    .pill.agent { background: #1e3a5f; color: #93c5fd; }
+    button, input[type="text"], input[type="url"] {
+      background: #20242e; color: #e6e8ee; border: 1px solid #353b4a;
+      border-radius: 6px; padding: 0.35rem 0.6rem; font-size: 0.82rem;
+      touch-action: manipulation;
+    }
+    button { cursor: pointer; user-select: none; -webkit-user-select: none; }
+    button:hover { background: #2a303d; }
+    button.active { background: #1e3a5f; border-color: #60a5fa; color: #dbeafe; }
+    button.primary { background: #1d4ed8; border-color: #3b82f6; color: #eff6ff; }
+    button.primary:hover { background: #2563eb; }
+    .spacer { flex: 1 1 auto; }
+    #btn-more { display: none; }
+    #screen {
+      flex: 1 1 auto; min-height: 0; position: relative;
+      display: flex; align-items: center; justify-content: center;
+      background: #090b0f; overflow: hidden;
+    }
+    #drawer {
+      display: none; padding: 0.6rem 0.75rem; background: #14171f;
+      border-top: 1px solid #2b303c; font-size: 0.8rem; max-height: 200px; overflow: auto;
+      flex: 0 0 auto;
+    }
+    #drawer.open { display: block; }
+    pre { margin: 0.25rem 0 0; font-family: ui-monospace, SFMono-Regular, monospace; }
+    #placeholder { color: #8c95a6; text-align: center; padding: 1.5rem; }
+
+    /* Off-screen editable input that triggers the native iOS/Android keyboard without auto-zoom. */
+    #kb-input {
+      position: fixed; left: 0; bottom: 0; width: 1px; height: 1px;
+      opacity: 0; pointer-events: none; font-size: 16px;
+      border: 0; padding: 0; margin: 0; background: transparent; color: transparent;
+      caret-color: transparent; resize: none;
+    }
+
+    /* Sticky bottom toolbar for mobile special keys + keyboard triggers. */
+    #keybar {
+      display: none; flex: 0 0 auto; background: #171a21; border-top: 1px solid #2b303c;
+      padding: 0.35rem 0.45rem calc(0.35rem + env(safe-area-inset-bottom, 0px));
+    }
+    #keybar.open { display: block; }
+    .keybar-strip {
+      display: flex; gap: 0.3rem; overflow-x: auto; -webkit-overflow-scrolling: touch;
+      scrollbar-width: none; padding-bottom: 1px;
+    }
+    .keybar-strip::-webkit-scrollbar { display: none; }
+    .keybar-strip button {
+      flex: 0 0 auto; min-width: 2.6rem; min-height: 2.4rem; padding: 0.3rem 0.55rem;
+      font-size: 0.8rem; font-weight: 600;
+    }
+
+    /* Toggleable full on-screen QWERTY + digit/symbol keyboard. */
+    #osk {
+      display: none; margin-top: 0.4rem; padding-top: 0.35rem;
+      border-top: 1px solid #262b36;
+      flex-direction: column; gap: 0.28rem;
+    }
+    #osk.open { display: flex; }
+    .osk-row { display: flex; gap: 0.24rem; justify-content: center; }
+    .osk-key {
+      flex: 1 1 0; min-width: 0; min-height: 2.45rem; padding: 0.2rem 0.1rem;
+      font-size: 0.88rem; font-weight: 500; text-align: center;
+      background: #222733; border: 1px solid #353b4a; border-radius: 6px;
+    }
+    .osk-key:active { background: #3b4459; }
+    .osk-key.wide { flex: 1.45 1 0; font-size: 0.76rem; font-weight: 600; }
+    .osk-key.space { flex: 4.2 1 0; font-size: 0.76rem; }
+    .osk-key.mod.active { background: #1e3a5f; border-color: #60a5fa; color: #dbeafe; }
+
+    @media (max-width: 720px) {
+      header { padding: 0.4rem 0.5rem; gap: 0.35rem; }
+      #btn-more { display: inline-flex; align-items: center; }
+      #controls {
+        display: none; width: 100%; flex-wrap: wrap; gap: 0.35rem;
+        padding-top: 0.35rem; border-top: 1px solid #262b36;
+      }
+      #controls.open { display: flex; }
+      #controls input[type="url"], #controls input[type="text"] { flex: 1 1 120px; min-width: 0; font-size: 16px; }
+      .brand { display: none; }
+      .spacer { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <strong class="brand">Fleet Desktop</strong>
+    <span id="worker-pill" class="pill">worker: disconnected</span>
+    <span id="lease-pill" class="pill">lease: idle (0)</span>
+    <button id="btn-vnc" class="primary" type="button">Connect VNC</button>
+    <button id="btn-keybar" type="button" title="Toggle keyboard bar">Keys</button>
+    <button id="btn-more" type="button">More</button>
+    <div id="controls">
+      <button id="btn-takeover" type="button">Takeover</button>
+      <button id="btn-release" type="button">Release</button>
+      <input id="open-url" type="url" placeholder="https://resy.com" size="20">
+      <button id="btn-open" type="button">Open URL</button>
+      <input id="clip-text" type="text" placeholder="Paste clipboard / OTP" size="16">
+      <button id="btn-clip" type="button">Send</button>
+      <span class="spacer"></span>
+      <button id="btn-drawer" type="button">Runs &amp; Grants</button>
+    </div>
+  </header>
+
+  <main id="screen">
+    <div id="placeholder">Click <strong>Connect VNC</strong> once <code>desktop-worker</code> is connected.</div>
+  </main>
+
+  <textarea id="kb-input" aria-label="Mobile keyboard input" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="enter"></textarea>
+
+  <section id="keybar" aria-label="On-screen keyboard controls">
+    <div class="keybar-strip">
+      <button id="btn-kb" type="button" title="Open native mobile keyboard">KB</button>
+      <button id="btn-osk" type="button" title="Toggle full on-screen keyboard">Full</button>
+      <button type="button" data-mod="ctrl">Ctrl</button>
+      <button type="button" data-mod="alt">Alt</button>
+      <button type="button" data-mod="super">Super</button>
+      <button type="button" data-mod="shift">Shift</button>
+      <button type="button" data-key="Escape">Esc</button>
+      <button type="button" data-key="Tab">Tab</button>
+      <button type="button" data-key="ArrowLeft">&larr;</button>
+      <button type="button" data-key="ArrowDown">&darr;</button>
+      <button type="button" data-key="ArrowUp">&uarr;</button>
+      <button type="button" data-key="ArrowRight">&rarr;</button>
+      <button type="button" data-key="Enter">Enter</button>
+      <button type="button" data-key="Backspace">Bksp</button>
+      <button type="button" data-key="Delete">Del</button>
+      <button type="button" data-key="Home">Home</button>
+      <button type="button" data-key="End">End</button>
+      <button type="button" data-key="PageUp">PgUp</button>
+      <button type="button" data-key="PageDown">PgDn</button>
+      <button type="button" data-combo="ctrl+l">URL</button>
+      <button type="button" data-combo="ctrl+c">Copy</button>
+      <button type="button" data-combo="ctrl+v">Paste</button>
+      <button type="button" data-combo="alt+left">Back</button>
+    </div>
+    <div id="osk" aria-label="On-screen QWERTY keyboard"></div>
+  </section>
+
+  <section id="drawer">
+    <strong id="meta"></strong>
+    <div style="margin-top:0.5rem"><strong>Recent Runs</strong><pre id="runs">[]</pre></div>
+    <div style="margin-top:0.5rem"><strong>Active Auto Grants</strong><pre id="grants">[]</pre></div>
+  </section>
+
+  <script type="module">
+    import RFB from "/novnc/core/rfb.js";
+    import KeyTable from "/novnc/core/input/keysym.js";
+    import keysyms from "/novnc/core/input/keysymdef.js";
+
+    const SENTINEL = " ";
+    const SPECIAL_KEYS = {
+      Escape: [KeyTable.XK_Escape, "Escape"],
+      Tab: [KeyTable.XK_Tab, "Tab"],
+      Enter: [KeyTable.XK_Return, "Enter"],
+      Backspace: [KeyTable.XK_BackSpace, "Backspace"],
+      Delete: [KeyTable.XK_Delete, "Delete"],
+      Home: [KeyTable.XK_Home, "Home"],
+      End: [KeyTable.XK_End, "End"],
+      PageUp: [KeyTable.XK_Page_Up, "PageUp"],
+      PageDown: [KeyTable.XK_Page_Down, "PageDown"],
+      ArrowLeft: [KeyTable.XK_Left, "ArrowLeft"],
+      ArrowUp: [KeyTable.XK_Up, "ArrowUp"],
+      ArrowDown: [KeyTable.XK_Down, "ArrowDown"],
+      ArrowRight: [KeyTable.XK_Right, "ArrowRight"],
+    };
+    const MOD_MAP = {
+      shift: [KeyTable.XK_Shift_L, "ShiftLeft"],
+      ctrl: [KeyTable.XK_Control_L, "ControlLeft"],
+      alt: [KeyTable.XK_Alt_L, "AltLeft"],
+      super: [KeyTable.XK_Super_L, "MetaLeft"],
+    };
+    const OSK_ROWS = [
+      [["1","!"],["2","@"],["3","#"],["4","$"],["5","%"],["6","^"],["7","&"],["8","*"],["9","("],["0",")"],["-","_"],["=","+"]],
+      [["q","Q"],["w","W"],["e","E"],["r","R"],["t","T"],["y","Y"],["u","U"],["i","I"],["o","O"],["p","P"]],
+      [["a","A"],["s","S"],["d","D"],["f","F"],["g","G"],["h","H"],["j","J"],["k","K"],["l","L"],[";",":"],["'","\""]],
+      [{mod:"shift",label:"Shift",cls:"wide"},["z","Z"],["x","X"],["c","C"],["v","V"],["b","B"],["n","N"],["m","M"],[",","<"],[".",">"],["/","?"],{key:"Backspace",label:"Bksp",cls:"wide"}],
+      [{key:"Escape",label:"Esc",cls:"wide"},{key:"Tab",label:"Tab",cls:"wide"},{char:" ",label:"Space",cls:"space"},{char:"@",label:"@"},{char:".",label:"."},{key:"Enter",label:"Enter",cls:"wide"}],
+    ];
+
+    let rfb = null;
+    let isComposing = false;
+    let lastSpecialKeyAt = 0;
+    const mods = { shift: false, ctrl: false, alt: false, super: false };
+
+    const screenEl = document.getElementById("screen");
+    const placeholderEl = document.getElementById("placeholder");
+    const btnVnc = document.getElementById("btn-vnc");
+    const btnKeybar = document.getElementById("btn-keybar");
+    const btnKb = document.getElementById("btn-kb");
+    const btnOsk = document.getElementById("btn-osk");
+    const btnMore = document.getElementById("btn-more");
+    const controlsEl = document.getElementById("controls");
+    const keybarEl = document.getElementById("keybar");
+    const oskEl = document.getElementById("osk");
+    const kbInput = document.getElementById("kb-input");
+
+    function updateModUI() {
+      document.querySelectorAll("[data-mod]").forEach((el) => {
+        el.classList.toggle("active", Boolean(mods[el.dataset.mod]));
+      });
+      oskEl.querySelectorAll("[data-ch]").forEach((el) => {
+        el.textContent = mods.shift ? el.dataset.sh : el.dataset.ch;
+      });
+    }
+
+    function clearMods() {
+      mods.shift = false;
+      mods.ctrl = false;
+      mods.alt = false;
+      mods.super = false;
+      updateModUI();
+    }
+
+    function activeModPairs(skipShift) {
+      const list = [];
+      for (const name of ["ctrl", "alt", "super", "shift"]) {
+        if (skipShift && name === "shift") continue;
+        if (mods[name]) list.push(MOD_MAP[name]);
+      }
+      return list;
+    }
+
+    function sendWithMods(keysym, code, skipShift) {
+      if (!rfb || keysym == null) return;
+      const held = activeModPairs(skipShift);
+      for (const [mks, mcode] of held) rfb.sendKey(mks, mcode, true);
+      rfb.sendKey(keysym, code || null, true);
+      rfb.sendKey(keysym, code || null, false);
+      for (let i = held.length - 1; i >= 0; i--) {
+        rfb.sendKey(held[i][0], held[i][1], false);
+      }
+      if (held.length > 0 || (skipShift && mods.shift)) clearMods();
+    }
+
+    function sendSpecial(name) {
+      const pair = SPECIAL_KEYS[name];
+      if (pair) sendWithMods(pair[0], pair[1], false);
+    }
+
+    function sendCombo(spec) {
+      if (!rfb) return;
+      const parts = spec.split("+");
+      const target = parts.pop();
+      const held = parts.map((p) => MOD_MAP[p]).filter(Boolean);
+      for (const [mks, mcode] of held) rfb.sendKey(mks, mcode, true);
+      if (target === "left") {
+        rfb.sendKey(KeyTable.XK_Left, "ArrowLeft", true);
+        rfb.sendKey(KeyTable.XK_Left, "ArrowLeft", false);
+      } else {
+        const ks = keysyms.lookup(target.codePointAt(0));
+        rfb.sendKey(ks, null, true);
+        rfb.sendKey(ks, null, false);
+      }
+      for (let i = held.length - 1; i >= 0; i--) {
+        rfb.sendKey(held[i][0], held[i][1], false);
+      }
+      clearMods();
+    }
+
+    function sendChar(ch) {
+      if (ch === "\n" || ch === "\r") {
+        sendSpecial("Enter");
+        return;
+      }
+      if (ch === "\t") {
+        sendSpecial("Tab");
+        return;
+      }
+      const cp = ch.codePointAt(0);
+      if (cp == null) return;
+      const ks = keysyms.lookup(cp);
+      const hasNonShift = mods.ctrl || mods.alt || mods.super;
+      // Only skip Shift_L when sending an already-shifted character without Ctrl/Alt/Super.
+      sendWithMods(ks, null, !hasNonShift);
+    }
+
+    function sendText(text) {
+      for (const ch of Array.from(text)) {
+        sendChar(ch);
+      }
+    }
+
+    function resetKBInput() {
+      if (isComposing) return;
+      kbInput.value = SENTINEL;
+      try { kbInput.setSelectionRange(SENTINEL.length, SENTINEL.length); } catch (_err) {}
+    }
+
+    function buildOSK() {
+      oskEl.innerHTML = "";
+      for (const row of OSK_ROWS) {
+        const rowEl = document.createElement("div");
+        rowEl.className = "osk-row";
+        for (const item of row) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "osk-key";
+          if (Array.isArray(item)) {
+            btn.dataset.ch = item[0];
+            btn.dataset.sh = item[1];
+            btn.textContent = item[0];
+            btn.addEventListener("pointerdown", (e) => e.preventDefault());
+            btn.addEventListener("click", () => {
+              const hasNonShift = mods.ctrl || mods.alt || mods.super;
+              const ch = (mods.shift && !hasNonShift) ? btn.dataset.sh : btn.dataset.ch;
+              sendChar(ch);
+            });
+          } else if (item.mod) {
+            btn.dataset.mod = item.mod;
+            btn.classList.add("mod");
+            if (item.cls) btn.classList.add(item.cls);
+            btn.textContent = item.label;
+            btn.addEventListener("pointerdown", (e) => e.preventDefault());
+            btn.addEventListener("click", () => {
+              mods[item.mod] = !mods[item.mod];
+              updateModUI();
+            });
+          } else if (item.key) {
+            if (item.cls) btn.classList.add(item.cls);
+            btn.textContent = item.label;
+            btn.addEventListener("pointerdown", (e) => e.preventDefault());
+            btn.addEventListener("click", () => sendSpecial(item.key));
+          } else if (item.char != null) {
+            if (item.cls) btn.classList.add(item.cls);
+            btn.textContent = item.label;
+            btn.addEventListener("pointerdown", (e) => e.preventDefault());
+            btn.addEventListener("click", () => sendChar(item.char));
+          }
+          rowEl.appendChild(btn);
+        }
+        oskEl.appendChild(rowEl);
+      }
+    }
+
+    async function refresh() {
+      try {
+        const r = await fetch("/api/status");
+        const data = await r.json();
+        const wp = document.getElementById("worker-pill");
+        wp.textContent = data.worker_connected ? "worker: connected" : "worker: disconnected";
+        wp.className = data.worker_connected ? "pill ok" : "pill";
+
+        const lp = document.getElementById("lease-pill");
+        lp.textContent = "lease: " + data.lease.owner + " (" + data.lease.lease_epoch + ")";
+        lp.className = data.lease.owner === "human" ? "pill human" : (data.lease.owner === "agent" ? "pill agent" : "pill");
+
+        document.getElementById("meta").textContent =
+          "VM: " + data.lima_instance + " | Browser: " + data.default_browser +
+          " | Mode: " + data.default_mode + " | Commit gate: " + data.commit_gate;
+        document.getElementById("runs").textContent = JSON.stringify(data.recent_runs || [], null, 2);
+        document.getElementById("grants").textContent = JSON.stringify(data.active_grants || [], null, 2);
+      } catch (_err) {
+        // Keep polling gracefully.
+      }
+    }
+
+    function setKeybarOpen(open) {
+      keybarEl.classList.toggle("open", open);
+      btnKeybar.classList.toggle("active", open);
+    }
+
+    function disconnectVNC() {
+      if (rfb) {
+        rfb.disconnect();
+        rfb = null;
+      }
+      placeholderEl.style.display = "block";
+      btnVnc.textContent = "Connect VNC";
+      setKeybarOpen(false);
+      oskEl.classList.remove("open");
+      btnOsk.classList.remove("active");
+      clearMods();
+    }
+
+    function connectVNC() {
+      if (rfb) {
+        disconnectVNC();
+        return;
+      }
+      placeholderEl.style.display = "none";
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      rfb = new RFB(screenEl, proto + location.host + "/ws/vnc", { wsProtocols: ["binary"] });
+      rfb.scaleViewport = true;
+      rfb.resizeSession = false;
+      rfb.showDotCursor = true;
+      rfb.addEventListener("connect", () => {
+        btnVnc.textContent = "Disconnect VNC";
+        setKeybarOpen(true);
+      });
+      rfb.addEventListener("disconnect", () => {
+        rfb = null;
+        placeholderEl.style.display = "block";
+        btnVnc.textContent = "Connect VNC";
+        setKeybarOpen(false);
+        clearMods();
+      });
+    }
+
+    // Wire native mobile keyboard bridge.
+    kbInput.addEventListener("focus", () => {
+      btnKb.classList.add("active");
+      resetKBInput();
+    });
+    kbInput.addEventListener("blur", () => {
+      btnKb.classList.remove("active");
+    });
+    kbInput.addEventListener("compositionstart", () => { isComposing = true; });
+    kbInput.addEventListener("compositionend", () => {
+      isComposing = false;
+      const val = kbInput.value.startsWith(SENTINEL) ? kbInput.value.slice(SENTINEL.length) : kbInput.value;
+      if (val) sendText(val);
+      resetKBInput();
+    });
+    kbInput.addEventListener("keydown", (e) => {
+      if (isComposing || e.key === "Unidentified") return;
+      if (SPECIAL_KEYS[e.key]) {
+        e.preventDefault();
+        lastSpecialKeyAt = Date.now();
+        sendSpecial(e.key);
+        resetKBInput();
+      }
+    });
+    kbInput.addEventListener("input", (e) => {
+      if (isComposing) return;
+      const recentSpecial = (Date.now() - lastSpecialKeyAt) < 30;
+      if (e.inputType === "deleteContentBackward" || kbInput.value === "") {
+        if (!recentSpecial) sendSpecial("Backspace");
+        resetKBInput();
+        return;
+      }
+      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+        if (!recentSpecial) sendSpecial("Enter");
+        resetKBInput();
+        return;
+      }
+      const val = kbInput.value.startsWith(SENTINEL) ? kbInput.value.slice(SENTINEL.length) : kbInput.value;
+      if (val) sendText(val);
+      resetKBInput();
+    });
+
+    // Wire top bar & keybar controls.
+    btnVnc.addEventListener("click", connectVNC);
+    btnKeybar.addEventListener("click", () => setKeybarOpen(!keybarEl.classList.contains("open")));
+    btnMore.addEventListener("click", () => controlsEl.classList.toggle("open"));
+    btnKb.addEventListener("click", () => {
+      if (document.activeElement === kbInput) {
+        kbInput.blur();
+      } else {
+        kbInput.focus({ preventScroll: true });
+      }
+    });
+    btnOsk.addEventListener("pointerdown", (e) => e.preventDefault());
+    btnOsk.addEventListener("click", () => {
+      const open = oskEl.classList.toggle("open");
+      btnOsk.classList.toggle("active", open);
+    });
+
+    keybarEl.querySelectorAll(".keybar-strip button").forEach((btn) => {
+      if (btn === btnKb || btn === btnOsk) return;
+      btn.addEventListener("pointerdown", (e) => e.preventDefault());
+      if (btn.dataset.mod) {
+        btn.addEventListener("click", () => {
+          mods[btn.dataset.mod] = !mods[btn.dataset.mod];
+          updateModUI();
+        });
+      } else if (btn.dataset.key) {
+        btn.addEventListener("click", () => sendSpecial(btn.dataset.key));
+      } else if (btn.dataset.combo) {
+        btn.addEventListener("click", () => sendCombo(btn.dataset.combo));
+      }
+    });
+
+    document.getElementById("btn-takeover").addEventListener("click", async () => {
+      await fetch("/api/lease/takeover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "console button" })
+      });
+      await refresh();
+    });
+    document.getElementById("btn-release").addEventListener("click", async () => {
+      await fetch("/api/lease/release", { method: "POST" });
+      await refresh();
+    });
+    document.getElementById("btn-open").addEventListener("click", async () => {
+      const url = document.getElementById("open-url").value.trim();
+      if (!url) return;
+      await fetch("/api/browser/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url })
+      });
+    });
+    document.getElementById("btn-clip").addEventListener("click", () => {
+      const el = document.getElementById("clip-text");
+      if (!rfb || !el.value) return;
+      rfb.clipboardPasteFrom(el.value);
+      el.value = "";
+    });
+    document.getElementById("btn-drawer").addEventListener("click", () => {
+      document.getElementById("drawer").classList.toggle("open");
+    });
+
+    buildOSK();
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>

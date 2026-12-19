@@ -20,13 +20,9 @@ additionalDisks:
   - name: "fleet-desktop-profiles"
     format: true
 
-# Forward only the macOS plugin loopback port (127.0.0.1:18440) into the VM; ignore all others.
+# Ignore guest->host TCP port forwarding; host plugin loopback (127.0.0.1:18440) is reverse-forwarded via SSH.
+# Note: Lima 2.x only supports `reverse: true` for Unix sockets, not TCP ports.
 portForwards:
-  - guestIP: "127.0.0.1"
-    guestPort: 18440
-    hostIP: "127.0.0.1"
-    hostPort: 18440
-    reverse: true
   - ignore: true
 
 provision:
@@ -51,6 +47,8 @@ provision:
         openbox \
         tint2 \
         x11-utils \
+        x11-xserver-utils \
+        python3-xdg \
         chromium \
         firefox-esr \
         fonts-noto \
@@ -67,7 +65,7 @@ provision:
       fi
       chown -R fleetdesktop:fleetdesktop /var/lib/fleet-desktop
 
-      install -d -o fleetdesktop -g fleetdesktop /home/fleetdesktop/.config/openbox
+      mkdir -p /home/fleetdesktop/.config/openbox
       cat > /home/fleetdesktop/.config/openbox/rc.xml <<'EOF'
       <?xml version="1.0" encoding="UTF-8"?>
       <openbox_config xmlns="http://openbox.org/3.4/rc">
@@ -79,4 +77,4 @@ provision:
         </applications>
       </openbox_config>
       EOF
-      chown fleetdesktop:fleetdesktop /home/fleetdesktop/.config/openbox/rc.xml
+      chown -R fleetdesktop:fleetdesktop /home/fleetdesktop/.config
