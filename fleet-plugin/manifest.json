@@ -1,6 +1,6 @@
 {
   "name": "fleet-desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Isolated Linux desktop computer-use worker (Lima Debian VM, AT-SPI2 Homerow targeting, 1Password blind-fill, embedded noVNC)",
   "source": "github:bdatdo0601/fleet-desktop",
   "auto_update": true,
