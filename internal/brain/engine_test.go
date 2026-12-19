@@ -63,11 +63,13 @@ func (f *fakeWorker) TypeSecret(_ context.Context, _ string, req protocol.TypeSe
 type fakeLLM struct {
 	textReplies   []string
 	textIdx       int
+	prompts       []string
 	visionReplies []string
 	visionCalls   int
 }
 
-func (f *fakeLLM) ChatText(_ context.Context, _, _, _ string) (string, llm.Usage, error) {
+func (f *fakeLLM) ChatText(_ context.Context, _, _, user string) (string, llm.Usage, error) {
+	f.prompts = append(f.prompts, user)
 	if f.textIdx >= len(f.textReplies) {
 		return `done "ok"`, llm.Usage{TotalTokens: 10}, nil
 	}

@@ -106,7 +106,16 @@ type EngineOptions struct {
 	BlindFiller *auth.BlindFiller
 	Audit       *audit.Store
 	NowFn       func() time.Time
+	// SleepFn waits between empty-map polls after a navigation (tests inject a no-op).
+	SleepFn func(ctx context.Context, d time.Duration) error
 }
+
+const (
+	// pageSettleTimeout bounds how long a turn waits for the browser to appear in the
+	// AT-SPI2 tree after the run opened a URL.
+	pageSettleTimeout = 10 * time.Second
+	pageSettlePoll    = 500 * time.Millisecond
+)
 
 type runContext struct {
 	req             TaskRequest
@@ -118,6 +127,7 @@ type runContext struct {
 	pendingMap      protocol.HomerowMap
 	lastReadText    string
 	forceVision     bool
+	awaitPage       bool
 	seenLoops       map[string]int
 }
 
@@ -130,6 +140,7 @@ type Engine struct {
 	blindFiller *auth.BlindFiller
 	audit       *audit.Store
 	nowFn       func() time.Time
+	sleepFn     func(ctx context.Context, d time.Duration) error
 	counter     atomic.Uint64
 
 	mu   sync.Mutex
@@ -141,6 +152,10 @@ func NewEngine(opts EngineOptions) *Engine {
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	sleepFn := opts.SleepFn
+	if sleepFn == nil {
+		sleepFn = sleepCtx
 	}
 	st := opts.Audit
 	if st == nil {
@@ -154,6 +169,7 @@ func NewEngine(opts EngineOptions) *Engine {
 		blindFiller: opts.BlindFiller,
 		audit:       st,
 		nowFn:       nowFn,
+		sleepFn:     sleepFn,
 		runs:        make(map[string]*runContext),
 	}
 }
@@ -261,6 +277,7 @@ func (e *Engine) StartTask(ctx context.Context, req TaskRequest) (audit.RunRecor
 		}); err != nil {
 			return e.finishRun(rc, "failed", "open start_url failed: "+err.Error(), ""), err
 		}
+		rc.awaitPage = true
 	}
 
 	return e.loop(ctx, rc, 0)
@@ -413,10 +430,14 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 		}
 
 		turnStart := e.nowFn()
-		hmap, err := e.worker.CompileMap(ctx, rc.req.WorkerID, protocol.CompileMapRequest{})
+		hmap, err := e.compileSettledMap(ctx, rc)
 		if err != nil {
 			return e.finishRun(rc, "failed", "compile_map failed: "+err.Error(), ""), err
 		}
+		if rc.awaitPage && len(hmap.Elements) == 0 {
+			return e.pauseRun(rc, "paused_human", emptyTreePrompt), nil
+		}
+		rc.awaitPage = false
 
 		branchPath := "short_circuit"
 		subGoal := rc.req.Goal
@@ -457,7 +478,11 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 		}
 		actions, parseErr := ParseActions(rawPlan)
 		if parseErr != nil || len(actions) == 0 {
-			e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, "invalid_plan", config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
+			summary := "invalid_plan"
+			if parseErr != nil {
+				summary = truncateSummary("invalid_plan: " + parseErr.Error())
+			}
+			e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, summary, config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
 			return e.pauseRun(rc, "paused_human", "planner emitted invalid action sequence"), nil
 		}
 
@@ -488,6 +513,10 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			return nil
 		}
 
+		// acted is set once this turn changes or reads the screen; a later done must wait
+		// for the next turn so the planner observes the result before it finishes.
+		acted := false
+	actionsLoop:
 		for _, a := range actions {
 			target := findEl(hmap.Elements, a.Tag)
 			risk, destructive := ClassifyActionRisk(a, target)
@@ -522,8 +551,15 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 				}
 			}
 
+			if a.Verb != "wait" && a.Verb != "done" {
+				acted = true
+			}
 			switch a.Verb {
 			case "done":
+				if acted {
+					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, "done deferred: observe result first", config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
+					break actionsLoop
+				}
 				if fErr := flushBatch(); fErr != nil {
 					if fErr.Error() == "human_takeover" {
 						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
@@ -573,14 +609,34 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 				}
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "read":
+				// Read after queued steps run, so the text reflects their result.
+				if fErr := flushBatch(); fErr != nil {
+					if fErr.Error() == "human_takeover" {
+						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
+					}
+					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				}
 				readResp, rErr := e.worker.ReadText(ctx, rc.req.WorkerID, protocol.ReadRequest{FrameSeq: hmap.FrameSeq, Target: a.Tag})
 				if rErr == nil {
 					rc.lastReadText = readResp.Text
 				}
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "open":
-				_, _ = e.worker.OpenURL(ctx, rc.req.WorkerID, protocol.OpenURLRequest{URL: a.Text, Browser: cfg.VM.DefaultBrowser})
-				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
+				// Navigation invalidates every tag in hmap: run queued steps, open, then replan.
+				if fErr := flushBatch(); fErr != nil {
+					if fErr.Error() == "human_takeover" {
+						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
+					}
+					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				}
+				verdict := config.VerdictAllow
+				if _, oErr := e.worker.OpenURL(ctx, rc.req.WorkerID, protocol.OpenURLRequest{URL: a.Text, Browser: cfg.VM.DefaultBrowser}); oErr != nil {
+					verdict = config.VerdictBlock
+				} else {
+					rc.awaitPage = true
+				}
+				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), verdict, e.nowFn().Sub(turnStart).Milliseconds())
+				break actionsLoop
 			case "locate_visual":
 				branchPath = "visual_fallback"
 				_, jpg, cErr := e.worker.Capture(ctx, rc.req.WorkerID, protocol.CaptureRequest{MaxWidth: 1280, Quality: 80})
@@ -680,6 +736,42 @@ func (e *Engine) finishRun(rc *runContext, status, summary, pausePrompt string) 
 	_, _ = e.leaseMgr.Release(rc.record.LeaseEpoch)
 	e.audit.SaveRun(rc.record)
 	return rc.record
+}
+
+const emptyTreePrompt = "AT-SPI2 tree is empty after opening the browser: the browser is not registered on the accessibility bus (restart fleet-desktop-worker in the VM)"
+
+// compileSettledMap compiles the Homerow map. After the run opened a URL it polls until
+// the browser appears in the AT-SPI2 tree or pageSettleTimeout passes.
+func (e *Engine) compileSettledMap(ctx context.Context, rc *runContext) (protocol.HomerowMap, error) {
+	var waited time.Duration
+	for {
+		hmap, err := e.worker.CompileMap(ctx, rc.req.WorkerID, protocol.CompileMapRequest{})
+		if err != nil || !rc.awaitPage || len(hmap.Elements) > 0 || waited >= pageSettleTimeout {
+			return hmap, err
+		}
+		if err := e.sleepFn(ctx, pageSettlePoll); err != nil {
+			return hmap, nil
+		}
+		waited += pageSettlePoll
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func truncateSummary(s string) string {
+	if len(s) > 160 {
+		return s[:160] + "..."
+	}
+	return s
 }
 
 func findEl(elements []protocol.Element, tag string) *protocol.Element {

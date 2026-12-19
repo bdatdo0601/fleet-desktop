@@ -2,6 +2,9 @@
 Description=Fleet Desktop worker daemon (outbound WS + AT-SPI2 + XTest)
 After=network-online.target desktop-session.service
 Wants=network-online.target desktop-session.service
+# Browsers the worker launches bind to the session's AT-SPI2 bus at startup. Restart the
+# worker (and its browser cgroup) with the session so no browser outlives its bus.
+PartOf=desktop-session.service
 
 [Service]
 Type=simple
