@@ -624,6 +624,21 @@ func validateBrowserURL(raw string) (string, error) {
 	return clean, nil
 }
 
+// chromiumArgs builds the Chromium command line for the persistent worker profile.
+// Anti-bot hygiene: zero --enable-automation or --remote-debugging-port flags.
+// --hide-crash-restore-bubble keeps the "Restore pages?" bubble from covering page
+// controls after the worker restarts with the desktop session.
+func chromiumArgs(profileDir, targetURL string) []string {
+	return []string{
+		"--user-data-dir=" + profileDir,
+		"--force-renderer-accessibility",
+		"--hide-crash-restore-bubble",
+		"--no-first-run",
+		"--no-default-browser-check",
+		targetURL,
+	}
+}
+
 func launchBrowserURL(_ context.Context, cfg Config, req protocol.OpenURLRequest) (protocol.OpenURLResponse, error) {
 	targetURL, err := validateBrowserURL(req.URL)
 	if err != nil {
@@ -649,14 +664,7 @@ func launchBrowserURL(_ context.Context, cfg Config, req protocol.OpenURLRequest
 		if err := os.MkdirAll(profileDir, 0o700); err != nil {
 			return protocol.OpenURLResponse{}, err
 		}
-		// Anti-bot hygiene: zero --enable-automation or --remote-debugging-port flags.
-		args = []string{
-			"--user-data-dir=" + profileDir,
-			"--force-renderer-accessibility",
-			"--no-first-run",
-			"--no-default-browser-check",
-			targetURL,
-		}
+		args = chromiumArgs(profileDir, targetURL)
 	case "firefox":
 		bin = findAnyExecutable("firefox-esr", "firefox")
 		if bin == "" {

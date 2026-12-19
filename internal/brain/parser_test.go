@@ -46,3 +46,37 @@ done "Booked"
 		t.Fatalf("expected commit non-destructive, got (%q, %v)", risk, dest)
 	}
 }
+
+func TestParseActionsSkipsPlannerProse(t *testing.T) {
+	t.Parallel()
+	out := "I can see the Resy.com homepage is already open. I need to click the \"Log in\" button (B22) to open the sign-in dialog.\n\nclick B22\nwait settle\ndone \"Sign-in dialog is now visible\""
+	actions, err := ParseActions(out)
+	if err != nil {
+		t.Fatalf("ParseActions: %v", err)
+	}
+	if len(actions) != 3 || actions[0].Verb != "click" || actions[0].Tag != "B22" || actions[2].Verb != "done" {
+		t.Fatalf("actions = %+v, want click B22, wait, done", actions)
+	}
+}
+
+func TestParseActionsRejectsPlaceholdersAndProseOnly(t *testing.T) {
+	t.Parallel()
+	for _, out := range []string{
+		"click <TAG>",
+		`fill TAG "x"`,
+		"I could not find the sign in link on this screen.",
+		"",
+	} {
+		if actions, err := ParseActions(out); err == nil {
+			t.Fatalf("ParseActions(%q) = %+v, want error", out, actions)
+		}
+	}
+}
+
+func TestParseActionsAcceptsBareDone(t *testing.T) {
+	t.Parallel()
+	actions, err := ParseActions("done")
+	if err != nil || len(actions) != 1 || actions[0].Verb != "done" || actions[0].Text != "" {
+		t.Fatalf("ParseActions(done) = (%+v, %v), want one done with empty summary", actions, err)
+	}
+}

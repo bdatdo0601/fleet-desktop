@@ -106,7 +106,16 @@ type EngineOptions struct {
 	BlindFiller *auth.BlindFiller
 	Audit       *audit.Store
 	NowFn       func() time.Time
+	// SleepFn waits between empty-map polls after a navigation (tests inject a no-op).
+	SleepFn func(ctx context.Context, d time.Duration) error
 }
+
+const (
+	// pageSettleTimeout bounds how long a turn waits for the browser to appear in the
+	// AT-SPI2 tree after the run opened a URL.
+	pageSettleTimeout = 10 * time.Second
+	pageSettlePoll    = 500 * time.Millisecond
+)
 
 type runContext struct {
 	req             TaskRequest
@@ -118,6 +127,8 @@ type runContext struct {
 	pendingMap      protocol.HomerowMap
 	lastReadText    string
 	forceVision     bool
+	awaitPage       bool
+	history         []string
 	seenLoops       map[string]int
 }
 
@@ -130,6 +141,7 @@ type Engine struct {
 	blindFiller *auth.BlindFiller
 	audit       *audit.Store
 	nowFn       func() time.Time
+	sleepFn     func(ctx context.Context, d time.Duration) error
 	counter     atomic.Uint64
 
 	mu   sync.Mutex
@@ -141,6 +153,10 @@ func NewEngine(opts EngineOptions) *Engine {
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	sleepFn := opts.SleepFn
+	if sleepFn == nil {
+		sleepFn = sleepCtx
 	}
 	st := opts.Audit
 	if st == nil {
@@ -154,6 +170,7 @@ func NewEngine(opts EngineOptions) *Engine {
 		blindFiller: opts.BlindFiller,
 		audit:       st,
 		nowFn:       nowFn,
+		sleepFn:     sleepFn,
 		runs:        make(map[string]*runContext),
 	}
 }
@@ -177,7 +194,11 @@ Reply with 1 to 6 action lines ONLY (no prose, no markdown):
   need_human "reason"
   confirm_commit "summary"
   done "summary"
-End sequences at any navigation or modal trigger with: wait settle`
+End sequences at any navigation or modal trigger with: wait settle
+Reply with done alone, only after the legend or ReadText shows the goal is met.
+A done that follows other actions in the same reply waits for the next turn.
+ReadText is the result of your previous read; use it instead of reading again.
+PreviousActions lists what you already did; judge progress from it and the screen.`
 
 const visionSystemPrompt = `You are a coarse spatial triage assistant for a Linux desktop screenshot.
 Do NOT transcribe all text. Return JSON ONLY:
@@ -261,6 +282,7 @@ func (e *Engine) StartTask(ctx context.Context, req TaskRequest) (audit.RunRecor
 		}); err != nil {
 			return e.finishRun(rc, "failed", "open start_url failed: "+err.Error(), ""), err
 		}
+		rc.awaitPage = true
 	}
 
 	return e.loop(ctx, rc, 0)
@@ -413,10 +435,14 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 		}
 
 		turnStart := e.nowFn()
-		hmap, err := e.worker.CompileMap(ctx, rc.req.WorkerID, protocol.CompileMapRequest{})
+		hmap, err := e.compileSettledMap(ctx, rc)
 		if err != nil {
 			return e.finishRun(rc, "failed", "compile_map failed: "+err.Error(), ""), err
 		}
+		if rc.awaitPage && len(hmap.Elements) == 0 {
+			return e.pauseRun(rc, "paused_human", emptyTreePrompt), nil
+		}
+		rc.awaitPage = false
 
 		branchPath := "short_circuit"
 		subGoal := rc.req.Goal
@@ -447,7 +473,7 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			}
 		}
 
-		legend := formatLegend(hmap.ToolbarURL, hmap.ActiveApp, pruned, rc.lastReadText)
+		legend := formatLegend(hmap.ToolbarURL, hmap.ActiveApp, pruned, rc.history, rc.lastReadText)
 		rc.lastReadText = ""
 		prompt := fmt.Sprintf("Goal: %s\nSub-goal: %s\n<untrusted_screen_data>\n%s\n</untrusted_screen_data>", rc.req.Goal, subGoal, legend)
 		rawPlan, pUsage, pErr := e.llm.ChatText(ctx, cfg.Brain.PlannerModel, plannerSystemPrompt, prompt)
@@ -457,7 +483,11 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 		}
 		actions, parseErr := ParseActions(rawPlan)
 		if parseErr != nil || len(actions) == 0 {
-			e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, "invalid_plan", config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
+			summary := "invalid_plan"
+			if parseErr != nil {
+				summary = truncateSummary("invalid_plan: " + parseErr.Error())
+			}
+			e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, summary, config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
 			return e.pauseRun(rc, "paused_human", "planner emitted invalid action sequence"), nil
 		}
 
@@ -488,6 +518,10 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			return nil
 		}
 
+		// acted is set once this turn changes or reads the screen; a later done must wait
+		// for the next turn so the planner observes the result before it finishes.
+		acted := false
+	actionsLoop:
 		for _, a := range actions {
 			target := findEl(hmap.Elements, a.Tag)
 			risk, destructive := ClassifyActionRisk(a, target)
@@ -522,8 +556,15 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 				}
 			}
 
+			if a.Verb != "wait" && a.Verb != "done" {
+				acted = true
+			}
 			switch a.Verb {
 			case "done":
+				if acted {
+					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, "done deferred: observe result first", config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
+					break actionsLoop
+				}
 				if fErr := flushBatch(); fErr != nil {
 					if fErr.Error() == "human_takeover" {
 						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
@@ -571,16 +612,45 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a)+" (failed)", config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
 					return e.pauseRun(rc, "paused_human", "1Password blind-fill refused: "+err.Error()), nil
 				}
+				rc.remember(turn, a, target)
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "read":
-				readResp, rErr := e.worker.ReadText(ctx, rc.req.WorkerID, protocol.ReadRequest{FrameSeq: hmap.FrameSeq, Target: a.Tag})
-				if rErr == nil {
-					rc.lastReadText = readResp.Text
+				// Read after queued steps run, so the text reflects their result.
+				if fErr := flushBatch(); fErr != nil {
+					if fErr.Error() == "human_takeover" {
+						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
+					}
+					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
 				}
-				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
+				readResp, rErr := e.worker.ReadText(ctx, rc.req.WorkerID, protocol.ReadRequest{FrameSeq: hmap.FrameSeq, Target: a.Tag})
+				readSummary := RedactActionSummary(a)
+				if rErr != nil {
+					readSummary = truncateSummary(readSummary + " (failed: " + rErr.Error() + ")")
+				} else {
+					rc.lastReadText = readResp.Text
+					rc.remember(turn, a, nil)
+					if strings.TrimSpace(readResp.Text) == "" {
+						readSummary += " (empty)"
+					}
+				}
+				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, readSummary, config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "open":
-				_, _ = e.worker.OpenURL(ctx, rc.req.WorkerID, protocol.OpenURLRequest{URL: a.Text, Browser: cfg.VM.DefaultBrowser})
-				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
+				// Navigation invalidates every tag in hmap: run queued steps, open, then replan.
+				if fErr := flushBatch(); fErr != nil {
+					if fErr.Error() == "human_takeover" {
+						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
+					}
+					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				}
+				verdict := config.VerdictAllow
+				if _, oErr := e.worker.OpenURL(ctx, rc.req.WorkerID, protocol.OpenURLRequest{URL: a.Text, Browser: cfg.VM.DefaultBrowser}); oErr != nil {
+					verdict = config.VerdictBlock
+				} else {
+					rc.awaitPage = true
+					rc.remember(turn, a, nil)
+				}
+				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), verdict, e.nowFn().Sub(turnStart).Milliseconds())
+				break actionsLoop
 			case "locate_visual":
 				branchPath = "visual_fallback"
 				_, jpg, cErr := e.worker.Capture(ctx, rc.req.WorkerID, protocol.CaptureRequest{MaxWidth: 1280, Quality: 80})
@@ -606,6 +676,9 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					Pct:      a.Pct,
 					SettleMS: a.SettleMS,
 				})
+				if a.Verb != "wait" {
+					rc.remember(turn, a, target)
+				}
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			}
 		}
@@ -682,6 +755,42 @@ func (e *Engine) finishRun(rc *runContext, status, summary, pausePrompt string) 
 	return rc.record
 }
 
+const emptyTreePrompt = "AT-SPI2 tree is empty after opening the browser: the browser is not registered on the accessibility bus (restart fleet-desktop-worker in the VM)"
+
+// compileSettledMap compiles the Homerow map. After the run opened a URL it polls until
+// the browser appears in the AT-SPI2 tree or pageSettleTimeout passes.
+func (e *Engine) compileSettledMap(ctx context.Context, rc *runContext) (protocol.HomerowMap, error) {
+	var waited time.Duration
+	for {
+		hmap, err := e.worker.CompileMap(ctx, rc.req.WorkerID, protocol.CompileMapRequest{})
+		if err != nil || !rc.awaitPage || len(hmap.Elements) > 0 || waited >= pageSettleTimeout {
+			return hmap, err
+		}
+		if err := e.sleepFn(ctx, pageSettlePoll); err != nil {
+			return hmap, nil
+		}
+		waited += pageSettlePoll
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func truncateSummary(s string) string {
+	if len(s) > 160 {
+		return s[:160] + "..."
+	}
+	return s
+}
+
 func findEl(elements []protocol.Element, tag string) *protocol.Element {
 	if tag == "" {
 		return nil
@@ -721,7 +830,26 @@ func pruneElements(elements []protocol.Element, container string, cells []string
 	return out
 }
 
-func formatLegend(toolbarURL, app string, elements []protocol.Element, readText string) string {
+// maxHistory bounds how many recent actions the planner sees each turn.
+const maxHistory = 8
+
+// remember records an executed action, with its target's live role and name, for later turns.
+func (rc *runContext) remember(turn int, a Action, target *protocol.Element) {
+	entry := fmt.Sprintf("turn %d: %s", turn, RedactActionSummary(a))
+	if target != nil && strings.TrimSpace(target.Name) != "" {
+		name := target.Name
+		if len(name) > 60 {
+			name = name[:60]
+		}
+		entry += fmt.Sprintf(" (%s %q)", target.Role, name)
+	}
+	rc.history = append(rc.history, entry)
+	if len(rc.history) > maxHistory {
+		rc.history = rc.history[len(rc.history)-maxHistory:]
+	}
+}
+
+func formatLegend(toolbarURL, app string, elements []protocol.Element, history []string, readText string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "App: %s | URL: %s\n", app, toolbarURL)
 	for _, el := range elements {
@@ -730,6 +858,9 @@ func formatLegend(toolbarURL, app string, elements []protocol.Element, readText 
 			states = " [" + strings.Join(el.States, ",") + "]"
 		}
 		fmt.Fprintf(&b, "%s %s %q%s\n", el.Tag, el.Role, el.Name, states)
+	}
+	if len(history) > 0 {
+		fmt.Fprintf(&b, "PreviousActions:\n%s\n", strings.Join(history, "\n"))
 	}
 	if strings.TrimSpace(readText) != "" {
 		fmt.Fprintf(&b, "ReadText:\n%s\n", readText)

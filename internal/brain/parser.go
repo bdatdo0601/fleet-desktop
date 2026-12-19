@@ -32,13 +32,25 @@ var (
 	kvAttrRe        = regexp.MustCompile(`([a-z_]+)=("([^"]*)"|[^\s]+)`)
 )
 
+// knownVerbs lists every action verb the Branch C planner may emit.
+var knownVerbs = map[string]bool{
+	"click": true, "fill": true, "toggle": true, "select": true, "scroll": true,
+	"open": true, "key": true, "read": true, "wait": true, "locate_visual": true,
+	"fill_secret": true, "need_otp": true, "need_human": true, "confirm_commit": true, "done": true,
+}
+
 // ParseActions parses the bounded line-oriented command output from Branch C.
+// Lines that do not start with a known verb are planner commentary and are skipped;
+// a malformed line that starts with a known verb is an error.
 func ParseActions(output string) ([]Action, error) {
 	lines := strings.Split(output, "\n")
 	var actions []Action
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "```") {
+			continue
+		}
+		if tokens := tokenizeLine(line); len(tokens) == 0 || !knownVerbs[strings.ToLower(tokens[0])] {
 			continue
 		}
 		a, err := parseOneLine(line)
@@ -50,7 +62,18 @@ func ParseActions(output string) ([]Action, error) {
 			break
 		}
 	}
+	if len(actions) == 0 {
+		return nil, fmt.Errorf("no action lines in planner output")
+	}
 	return actions, nil
+}
+
+func parseTag(verb, token string) (string, error) {
+	tag := strings.ToUpper(token)
+	if !isTagLike(tag) {
+		return "", fmt.Errorf("%s target %q is not a Homerow tag", verb, token)
+	}
+	return tag, nil
 }
 
 func parseOneLine(line string) (Action, error) {
@@ -65,24 +88,40 @@ func parseOneLine(line string) (Action, error) {
 		if len(tokens) < 2 {
 			return Action{}, fmt.Errorf("click requires tag")
 		}
-		a.Tag = strings.ToUpper(tokens[1])
+		tag, err := parseTag(verb, tokens[1])
+		if err != nil {
+			return Action{}, err
+		}
+		a.Tag = tag
 	case "fill":
 		if len(tokens) < 3 {
 			return Action{}, fmt.Errorf("fill requires tag and text")
 		}
-		a.Tag = strings.ToUpper(tokens[1])
+		tag, err := parseTag(verb, tokens[1])
+		if err != nil {
+			return Action{}, err
+		}
+		a.Tag = tag
 		a.Text = tokens[2]
 	case "toggle":
 		if len(tokens) < 3 {
 			return Action{}, fmt.Errorf("toggle requires tag and on|off")
 		}
-		a.Tag = strings.ToUpper(tokens[1])
+		tag, err := parseTag(verb, tokens[1])
+		if err != nil {
+			return Action{}, err
+		}
+		a.Tag = tag
 		a.Text = strings.ToLower(tokens[2])
 	case "select":
 		if len(tokens) < 3 {
 			return Action{}, fmt.Errorf("select requires tag and option")
 		}
-		a.Tag = strings.ToUpper(tokens[1])
+		tag, err := parseTag(verb, tokens[1])
+		if err != nil {
+			return Action{}, err
+		}
+		a.Tag = tag
 		a.Text = tokens[2]
 	case "scroll":
 		idx := 1
@@ -100,7 +139,11 @@ func parseOneLine(line string) (Action, error) {
 				a.Pct = n
 			}
 		}
-	case "open", "locate_visual", "need_human", "confirm_commit", "done":
+	case "done":
+		if len(tokens) >= 2 {
+			a.Text = tokens[1]
+		}
+	case "open", "locate_visual", "need_human", "confirm_commit":
 		if len(tokens) < 2 {
 			return Action{}, fmt.Errorf("%s requires quoted argument", verb)
 		}
@@ -129,7 +172,11 @@ func parseOneLine(line string) (Action, error) {
 		if len(tokens) < 2 {
 			return Action{}, fmt.Errorf("fill_secret requires tag")
 		}
-		a.Tag = strings.ToUpper(tokens[1])
+		tag, err := parseTag(verb, tokens[1])
+		if err != nil {
+			return Action{}, err
+		}
+		a.Tag = tag
 		for _, m := range kvAttrRe.FindAllStringSubmatch(line, -1) {
 			k := strings.ToLower(m[1])
 			v := m[3]
