@@ -64,8 +64,9 @@ func runServe() error {
 	}
 	addr := listenAddrFromEnv(os.Getenv)
 	handler := server.New(server.Options{
-		Config:  cfgMgr,
-		Version: Version,
+		Config:      cfgMgr,
+		WorkerToken: os.Getenv("WORKER_TOKEN"),
+		Version:     Version,
 	})
 	httpSrv := &http.Server{
 		Addr:              addr,

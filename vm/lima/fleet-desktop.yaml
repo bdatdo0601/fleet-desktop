@@ -20,8 +20,13 @@ additionalDisks:
   - name: "fleet-desktop-profiles"
     format: true
 
-# Disable automatic host port forwarding; the worker connects outbound to the plugin WebSocket.
+# Forward only the macOS plugin loopback port (127.0.0.1:18440) into the VM; ignore all others.
 portForwards:
+  - guestIP: "127.0.0.1"
+    guestPort: 18440
+    hostIP: "127.0.0.1"
+    hostPort: 18440
+    reverse: true
   - ignore: true
 
 provision:

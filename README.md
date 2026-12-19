@@ -31,8 +31,10 @@ See [`docs/design.md`](docs/design.md) for the full design specification.
 ## Provision the Lima Debian VM
 
 ```sh
-WORKER_TOKEN=<token> PLUGIN_WS_URL=ws://host.lima.internal:18440/ws/worker ./scripts/lima-setup.sh
+WORKER_TOKEN=<token> ./scripts/lima-setup.sh
 ```
+
+By default, Lima reverse-forwards `127.0.0.1:18440` inside the VM to `127.0.0.1:18440` on macOS so `fleet-desktop` stays bound strictly to loopback. Override `PLUGIN_WS_URL` (e.g., `wss://desktop-hub.example/ws/worker`) for standalone Linux hosts.
 
 The script creates the persistent `fleet-desktop-profiles` disk (if missing), starts the `fleet-desktop` Lima instance (`vm/lima/fleet-desktop.yaml`), cross-compiles and installs `desktop-worker`, writes `/etc/fleet-desktop/worker.env` (`0600`), and restarts the `systemd` units.
 
@@ -48,9 +50,10 @@ shellcheck scripts/lima-setup.sh
 
 ## Status
 
-Phase 1 scaffold is in place:
-- Design spec, Fleet plugin manifest/schema/skill, Lima `vz` config, and `systemd` units.
-- Pure-Go plugin server, Streamable HTTP MCP endpoint, binary frame protocol & HTTPS origin matcher, monotonic lease manager, per-site `commit_gate` auto-grant evaluator, and `desktop-worker` CLI skeleton.
+Phase 1 live bring-up is complete:
+- Design spec, Fleet plugin manifest/schema/skill, Lima `vz` config (with reverse loopback forward `127.0.0.1:18440`), and `systemd` units.
+- Zero-dependency RFC 6455 WebSocket layer (`internal/ws`), authenticated worker hub with multiplexed binary VNC streaming (`internal/hub`), and outbound `desktop-worker` daemon (`internal/worker` + `cmd/desktop-worker`).
+- Vendored embedded **noVNC 1.7.0** viewer (`internal/server/novnc`) with clipboard paste helper, live `desktop_open_url` MCP dispatch, and RFB human-input preemptive lease takeover.
 - Multi-arch CI and release bundle packager (`scripts/package-plugin-release.mjs`).
 
-Next milestones: live WebSocket relay + noVNC static viewer (Phase 1 bring-up), AT-SPI2 Homerow compiler + `XTest` dispatch (Phase 2), staged Brain + Jev (Phase 3), and 1Password blind-fill + `#chat` OTP relay (Phase 4).
+Next milestones: AT-SPI2 Homerow compiler + `XTest` dispatch (Phase 2), staged Brain + Jev + SQLite trace store (Phase 3), and 1Password blind-fill + `#chat` OTP relay (Phase 4).

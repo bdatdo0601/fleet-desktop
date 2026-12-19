@@ -4,7 +4,7 @@ set -euo pipefail
 INSTANCE="${LIMA_INSTANCE:-fleet-desktop}"
 DISK_NAME="${LIMA_DISK_NAME:-fleet-desktop-profiles}"
 DISK_SIZE="${LIMA_DISK_SIZE:-16GiB}"
-PLUGIN_WS_URL="${PLUGIN_WS_URL:-ws://host.lima.internal:18440/ws/worker}"
+PLUGIN_WS_URL="${PLUGIN_WS_URL:-ws://127.0.0.1:18440/ws/worker}"
 WORKER_TOKEN="${WORKER_TOKEN:-}"
 WORKER_ID="${WORKER_ID:-${INSTANCE}}"
 PROFILES_DIR="/var/lib/fleet-desktop/profiles"

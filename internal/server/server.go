@@ -2,20 +2,26 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
 
 	"github.com/bdatdo0601/fleet-desktop/internal/config"
+	"github.com/bdatdo0601/fleet-desktop/internal/hub"
 	"github.com/bdatdo0601/fleet-desktop/internal/lease"
 	"github.com/bdatdo0601/fleet-desktop/internal/mcp"
+	"github.com/bdatdo0601/fleet-desktop/internal/protocol"
+	"github.com/bdatdo0601/fleet-desktop/internal/ws"
 )
 
-// Server serves health, MCP, lease control, config reload, and the Phase 1 admin console.
+// Server serves health, MCP, worker WS, multiplexed noVNC WS, lease control, and the embedded noVNC console.
 type Server struct {
 	cfgMgr    *config.Manager
 	leaseMgr  *lease.Manager
+	hub       *hub.Hub
 	mcpSrv    *mcp.Server
+	novncSrv  http.Handler
 	version   string
 	startedAt time.Time
 	nowFn     func() time.Time
@@ -24,13 +30,15 @@ type Server struct {
 
 // Options configures a Server instance.
 type Options struct {
-	Config  *config.Manager
-	Lease   *lease.Manager
-	Version string
-	NowFn   func() time.Time
+	Config      *config.Manager
+	Lease       *lease.Manager
+	Hub         *hub.Hub
+	WorkerToken string
+	Version     string
+	NowFn       func() time.Time
 }
 
-// New constructs a Server with all Phase 1 routes registered.
+// New constructs a Server with all Phase 1 live routes registered.
 func New(opts Options) *Server {
 	nowFn := opts.NowFn
 	if nowFn == nil {
@@ -40,16 +48,28 @@ func New(opts Options) *Server {
 	if leaseMgr == nil {
 		leaseMgr = lease.New(nowFn)
 	}
+	workerHub := opts.Hub
+	if workerHub == nil {
+		workerHub = hub.New(hub.Options{
+			WorkerToken: opts.WorkerToken,
+			Config:      opts.Config,
+			Lease:       leaseMgr,
+			NowFn:       nowFn,
+		})
+	}
 	backend := &mcp.DefaultBackend{
 		Config:  opts.Config,
 		Lease:   leaseMgr,
+		Hub:     workerHub,
 		Version: opts.Version,
 		NowFn:   nowFn,
 	}
 	s := &Server{
 		cfgMgr:    opts.Config,
 		leaseMgr:  leaseMgr,
+		hub:       workerHub,
 		mcpSrv:    mcp.NewServer(backend, opts.Version),
+		novncSrv:  newNoVNCHandler(),
 		version:   opts.Version,
 		startedAt: nowFn(),
 		nowFn:     nowFn,
@@ -64,7 +84,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/status", s.handleStatus)
 	s.mux.HandleFunc("POST /api/lease/takeover", s.handleLeaseTakeover)
 	s.mux.HandleFunc("POST /api/lease/release", s.handleLeaseRelease)
+	s.mux.HandleFunc("POST /api/browser/open", s.handleBrowserOpen)
 	s.mux.HandleFunc("POST /internal/config-reload", s.handleConfigReload)
+	s.mux.HandleFunc("GET /ws/worker", s.hub.ServeWorkerWS)
+	s.mux.HandleFunc("GET /ws/vnc", s.handleVNCWS)
+	s.mux.Handle("GET /novnc/", s.novncSrv)
 	s.mux.Handle("POST /mcp", s.mcpSrv)
 	s.mux.HandleFunc("GET /{$}", s.handleIndex)
 }
@@ -72,6 +96,11 @@ func (s *Server) routes() {
 // ServeHTTP dispatches incoming requests to the plugin mux.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
+}
+
+// Hub returns the worker hub managed by this server.
+func (s *Server) Hub() *hub.Hub {
+	return s.hub
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -83,7 +112,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"ok":               true,
 		"version":          s.version,
 		"uptime_sec":       uptime,
-		"worker_connected": false,
+		"worker_connected": s.hub.Connected(),
 	})
 }
 
@@ -93,8 +122,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"version":          s.version,
-		"phase":            "phase1_scaffold",
-		"worker_connected": false,
+		"phase":            "phase1_live",
+		"worker_connected": s.hub.Connected(),
+		"workers":          s.hub.Workers(),
 		"lima_instance":    cfg.VM.LimaInstance,
 		"default_browser":  cfg.VM.DefaultBrowser,
 		"default_mode":     cfg.Policy.DefaultMode,
@@ -122,7 +152,32 @@ func (s *Server) handleLeaseTakeover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLeaseRelease(w http.ResponseWriter, _ *http.Request) {
 	st := s.leaseMgr.ForceRelease("admin UI release")
+	s.hub.BroadcastLease(st)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lease": st})
+}
+
+func (s *Server) handleBrowserOpen(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL     string `json:"url"`
+		Browser string `json:"browser"`
+		Worker  string `json:"worker"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	if req.Browser == "" {
+		req.Browser = s.cfgMgr.Config().VM.DefaultBrowser
+	}
+	var resp protocol.OpenURLResponse
+	if err := s.hub.Call(r.Context(), req.Worker, protocol.MsgBrowserOpenURL, protocol.OpenURLRequest{
+		URL:     req.URL,
+		Browser: req.Browser,
+	}, &resp); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleConfigReload(w http.ResponseWriter, _ *http.Request) {
@@ -131,6 +186,61 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleVNCWS(w http.ResponseWriter, r *http.Request) {
+	if !s.hub.Connected() {
+		http.Error(w, hub.ErrNoWorker.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	conn, err := ws.Upgrade(w, r, "binary")
+	if err != nil {
+		http.Error(w, "websocket upgrade failed: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	vnc, err := s.hub.OpenVNC(ctx, r.URL.Query().Get("worker"))
+	if err != nil {
+		return
+	}
+	defer vnc.Close()
+
+	go func() {
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case data, ok := <-vnc.Recv():
+				if !ok {
+					return
+				}
+				if wErr := conn.WriteBinary(data); wErr != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		op, payload, rErr := conn.ReadMessage(ctx)
+		if rErr != nil {
+			return
+		}
+		if op != ws.OpcodeBinary {
+			continue
+		}
+		if protocol.IsRFBHumanInput(payload) && s.leaseMgr.State().Owner != lease.OwnerHuman {
+			s.leaseMgr.PreemptHuman("noVNC input")
+		}
+		if sErr := vnc.Send(payload); sErr != nil {
+			return
+		}
+	}
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
@@ -152,56 +262,154 @@ const indexHTML = `<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Fleet Desktop</title>
   <style>
-    :root { color-scheme: dark light; font-family: system-ui, -apple-system, sans-serif; }
-    body { max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
-    .card { border: 1px solid #8884; border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
-    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
-    button { padding: 0.5rem 0.9rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; }
-    code, pre { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.9rem; }
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; height: 100%; background: #0f1115; color: #e6e8ee; }
+    body { display: flex; flex-direction: column; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;
+      padding: 0.5rem 0.75rem; background: #171a21; border-bottom: 1px solid #2b303c;
+      font-size: 0.85rem;
+    }
+    .pill {
+      padding: 0.2rem 0.55rem; border-radius: 999px; font-weight: 600;
+      background: #2b303c; color: #c7ccd8;
+    }
+    .pill.ok { background: #164e34; color: #6ee7b7; }
+    .pill.human { background: #5c3d11; color: #fcd34d; }
+    .pill.agent { background: #1e3a5f; color: #93c5fd; }
+    button, input[type="text"], input[type="url"] {
+      background: #20242e; color: #e6e8ee; border: 1px solid #353b4a;
+      border-radius: 6px; padding: 0.35rem 0.6rem; font-size: 0.82rem;
+    }
+    button { cursor: pointer; }
+    button:hover { background: #2a303d; }
+    .spacer { flex: 1 1 auto; }
+    #screen { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; background: #090b0f; overflow: hidden; }
+    #grants-panel {
+      display: none; padding: 0.6rem 0.75rem; background: #14171f;
+      border-top: 1px solid #2b303c; font-size: 0.8rem; max-height: 160px; overflow: auto;
+    }
+    #grants-panel.open { display: block; }
+    pre { margin: 0.25rem 0 0; font-family: ui-monospace, SFMono-Regular, monospace; }
+    #placeholder { color: #8c95a6; text-align: center; padding: 1.5rem; }
   </style>
 </head>
 <body>
-  <h1>Fleet Desktop</h1>
-  <p>Isolated Linux desktop control console (Phase 1 scaffold). Embedded noVNC attaches once <code>desktop-worker</code> connects.</p>
-  <div class="card">
-    <div class="row">
-      <strong>Lease:</strong> <span id="lease-owner">loading</span>
-      <span>(epoch <code id="lease-epoch">-</code>)</span>
-      <strong>Worker:</strong> <span id="worker-state">disconnected</span>
-    </div>
-    <p id="meta"></p>
-    <div class="row">
-      <button id="btn-takeover" type="button">Human Takeover</button>
-      <button id="btn-release" type="button">Release to Idle</button>
-      <button id="btn-refresh" type="button">Refresh</button>
-    </div>
-  </div>
-  <div class="card">
+  <header>
+    <strong>Fleet Desktop</strong>
+    <span id="worker-pill" class="pill">worker: disconnected</span>
+    <span id="lease-pill" class="pill">lease: idle (0)</span>
+    <button id="btn-vnc" type="button">Connect VNC</button>
+    <button id="btn-takeover" type="button">Human Takeover</button>
+    <button id="btn-release" type="button">Release</button>
+    <input id="open-url" type="url" placeholder="https://resy.com" size="22">
+    <button id="btn-open" type="button">Open URL</button>
+    <input id="clip-text" type="text" placeholder="Paste clipboard / OTP" size="18">
+    <button id="btn-clip" type="button">Send</button>
+    <span class="spacer"></span>
+    <button id="btn-grants" type="button">Grants</button>
+  </header>
+  <main id="screen">
+    <div id="placeholder">Click <strong>Connect VNC</strong> once <code>desktop-worker</code> is connected.</div>
+  </main>
+  <section id="grants-panel">
     <strong>Active Auto Grants</strong>
+    <span id="meta"></span>
     <pre id="grants">[]</pre>
-  </div>
-  <script>
+  </section>
+  <script type="module">
+    import RFB from "/novnc/core/rfb.js";
+
+    let rfb = null;
+    const screenEl = document.getElementById("screen");
+    const placeholderEl = document.getElementById("placeholder");
+    const btnVnc = document.getElementById("btn-vnc");
+
     async function refresh() {
-      const r = await fetch("/api/status");
-      const data = await r.json();
-      document.getElementById("lease-owner").textContent = data.lease.owner;
-      document.getElementById("lease-epoch").textContent = String(data.lease.lease_epoch);
-      document.getElementById("worker-state").textContent = data.worker_connected ? "connected" : "disconnected";
-      document.getElementById("meta").textContent =
-        "VM: " + data.lima_instance + " | Browser: " + data.default_browser +
-        " | Mode: " + data.default_mode + " | Commit gate: " + data.commit_gate;
-      document.getElementById("grants").textContent = JSON.stringify(data.active_grants || [], null, 2);
+      try {
+        const r = await fetch("/api/status");
+        const data = await r.json();
+        const wp = document.getElementById("worker-pill");
+        wp.textContent = data.worker_connected ? "worker: connected" : "worker: disconnected";
+        wp.className = data.worker_connected ? "pill ok" : "pill";
+
+        const lp = document.getElementById("lease-pill");
+        lp.textContent = "lease: " + data.lease.owner + " (" + data.lease.lease_epoch + ")";
+        lp.className = data.lease.owner === "human" ? "pill human" : (data.lease.owner === "agent" ? "pill agent" : "pill");
+
+        document.getElementById("meta").textContent =
+          " — VM: " + data.lima_instance + " | Browser: " + data.default_browser +
+          " | Mode: " + data.default_mode + " | Commit gate: " + data.commit_gate;
+        document.getElementById("grants").textContent = JSON.stringify(data.active_grants || [], null, 2);
+      } catch (_err) {
+        // Keep polling gracefully.
+      }
     }
+
+    function disconnectVNC() {
+      if (rfb) {
+        rfb.disconnect();
+        rfb = null;
+      }
+      placeholderEl.style.display = "block";
+      btnVnc.textContent = "Connect VNC";
+    }
+
+    function connectVNC() {
+      if (rfb) {
+        disconnectVNC();
+        return;
+      }
+      placeholderEl.style.display = "none";
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      rfb = new RFB(screenEl, proto + location.host + "/ws/vnc", { wsProtocols: ["binary"] });
+      rfb.scaleViewport = true;
+      rfb.resizeSession = false;
+      rfb.addEventListener("connect", () => {
+        btnVnc.textContent = "Disconnect VNC";
+      });
+      rfb.addEventListener("disconnect", () => {
+        rfb = null;
+        placeholderEl.style.display = "block";
+        btnVnc.textContent = "Connect VNC";
+      });
+    }
+
+    btnVnc.addEventListener("click", connectVNC);
     document.getElementById("btn-takeover").addEventListener("click", async () => {
-      await fetch("/api/lease/takeover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "console button" }) });
+      await fetch("/api/lease/takeover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "console button" })
+      });
       await refresh();
     });
     document.getElementById("btn-release").addEventListener("click", async () => {
       await fetch("/api/lease/release", { method: "POST" });
       await refresh();
     });
-    document.getElementById("btn-refresh").addEventListener("click", refresh);
+    document.getElementById("btn-open").addEventListener("click", async () => {
+      const url = document.getElementById("open-url").value.trim();
+      if (!url) return;
+      await fetch("/api/browser/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url })
+      });
+    });
+    document.getElementById("btn-clip").addEventListener("click", () => {
+      const el = document.getElementById("clip-text");
+      if (!rfb || !el.value) return;
+      rfb.clipboardPasteFrom(el.value);
+      el.value = "";
+    });
+    document.getElementById("btn-grants").addEventListener("click", () => {
+      document.getElementById("grants-panel").classList.toggle("open");
+    });
+
     refresh();
+    setInterval(refresh, 3000);
   </script>
 </body>
 </html>

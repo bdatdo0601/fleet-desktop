@@ -88,7 +88,7 @@ Debian 12 ARM64 VM via Lima (vz)  [or standalone managed Linux node: desktop-wor
 Operational rules:
 - Cap the Lima VM at `cpus: 4`, `memory: "4GiB"`, `disk: "20GiB"`.
 - Keep all local AI (Ollama, `whisper-cli`, Kokoro TTS, Apple Vision) on **macOS** because Apple Silicon Linux VMs lack Metal GPU passthrough.
-- Connect the co-located Lima VM via `host.lima.internal:18440` (or restricted socket/tunnel) authenticated with `WORKER_TOKEN`. Remote `managed` Linux nodes connect over Nebula WSS with the same token.
+- Connect the co-located Lima VM via Lima's reverse loopback port-forward (`127.0.0.1:18440` inside the VM -> `127.0.0.1:18440` on macOS, ignoring all other ports) authenticated with `WORKER_TOKEN`. Remote `managed` Linux nodes connect over Nebula WSS with the same token.
 
 ### Debian 12 (Minimal ARM64) Packages
 Use Debian 12 minimal rather than Ubuntu Desktop to avoid Snap Chromium sandboxing regressions (which break AT-SPI2 D-Bus trees and custom profile paths) and Wayland portal dialogs:
@@ -141,7 +141,7 @@ The external plugin matches `bdatdo0601/big-boi-home` conventions and validates 
 | `desktop_grant_auto` | Create, list, or revoke user-authorized per-site or timed `commit_gate: auto` grants | `action` (`grant` \| `list` \| `revoke`), `domain?`, `duration?` (`ttl_15m` \| `ttl_30m` \| `ttl_2h` \| `topic` \| `session`), `allow_commit?`, `allow_actions?`, `trigger_source` |
 
 ### Admin-Only Edge UI (`https://desktop.<mesh-domain>`)
-- **Embedded noVNC viewer:** Proxies multiplexed RFB frames from the selected `desktop-worker` over the plugin WebSocket; zero inbound VNC ports opened on the VM. (Phase 1 scaffold ships a status + lease control console; Phase 1 live bring-up mounts the noVNC canvas and RFB relay.)
+- **Embedded noVNC viewer:** Proxies multiplexed RFB frames from the selected `desktop-worker` over `/ws/vnc` (subprotocol `binary`) using vendored `@novnc/novnc@1.7.0` core (`internal/server/novnc`); zero inbound VNC ports opened on the VM and zero CDN dependencies. Deliberate RFB `KeyEvent` and clicked `PointerEvent` frames preemptively flip the lease to `human`.
 - **Lease toggle (`Agent` / `Human Takeover`):** Calls `POST /api/lease/takeover` and `POST /api/lease/release`, advancing `lease_epoch` monotonically.
 - **Clipboard helper & run trace viewer:** Safe mobile paste box and redacted step history (never logging secrets or OTP values).
 
@@ -298,7 +298,7 @@ Record per-run (`desktop_runs`) and per-step (`desktop_steps`) rows with redacte
 
 | Phase | Deliverable | Exit Criteria |
 |---|---|---|
-| **1. Scaffold & Lima noVNC Bring-Up** | Repo scaffold (done), Lima `vz` Debian VM boot, persistent profile disk, live WS hub, RFB relay, and embedded noVNC viewer | Owner opens `https://desktop.<mesh-domain>`, signs into Resy, restarts Lima VM, and retains cookies |
+| **1. Scaffold & Lima noVNC Bring-Up** | Public repo, Lima `vz` Debian VM config (reverse loopback `127.0.0.1:18440`), `systemd` units, live WS hub, outbound `desktop-worker`, RFB relay, vendored noVNC 1.7.0 viewer, and RFB human-input takeover | Owner opens `https://desktop.<mesh-domain>`, signs into Resy, restarts Lima VM, and retains cookies (code complete; host boot pending `brew install lima`) |
 | **2. AT-SPI2 Homerow & `XTest`** | `screen.capture`, `screen.compile_map` (with native `toolbar_url`), `screen.read`, and `input.exec_sequence` with pre-step liveness and `XTest` cadence | `HomerowMap` compiles in `< 50 ms` on Chromium & Firefox; `screen_changed` aborts queued steps; zero automation flags |
 | **3. Staged Brain, Jev & Audit Store** | Branch A parallel coarse vision, short-circuit gate, Branch C Jev + fast text LLM, `locate_visual` crop fallback, loop breaker, and SQLite traces | Unsubscribe batch and Resy lookup run end-to-end from `#chat` |
 | **4. 4-Tier Auth Ladder** | `OP_DESKTOP_SERVICE_ACCOUNT_TOKEN` resolution (`FleetDesktop` + TOTP), origin/role gating, `need_otp` `#chat` A2UI card, optional Gmail pickup | Zero secret bytes in LLM prompts, logs, clipboard, or SQLite; spoofed DOM URL fails closed |

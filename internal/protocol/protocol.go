@@ -28,7 +28,72 @@ const (
 
 	// MaxBinaryPayloadBytes bounds a single binary frame payload (16 MiB).
 	MaxBinaryPayloadBytes = 16 << 20
+
+	// Control envelope message types.
+	MsgWorkerHello    = "worker.hello"
+	MsgPluginWelcome  = "plugin.welcome"
+	MsgLeaseUpdate    = "lease.update"
+	MsgVNCStream      = "vnc.stream"
+	MsgBrowserOpenURL = "browser.open_url"
+	MsgWorkerPing     = "worker.ping"
+	MsgRPCResponse    = "rpc.response"
 )
+
+// DisplayGeometry describes the virtual X11 display size in pixels.
+type DisplayGeometry struct {
+	Width  int `json:"w"`
+	Height int `json:"h"`
+}
+
+// WorkerHello is the first control message sent by desktop-worker after connecting.
+type WorkerHello struct {
+	WorkerID    string          `json:"worker_id"`
+	Hostname    string          `json:"hostname"`
+	Arch        string          `json:"arch"`
+	OS          string          `json:"os"`
+	Version     string          `json:"version,omitempty"`
+	Display     DisplayGeometry `json:"display"`
+	Browsers    []string        `json:"browsers,omitempty"`
+	ATSPIReady  bool            `json:"atspi_ready"`
+	XTestReady  bool            `json:"xtest_ready"`
+	ActiveLease uint64          `json:"active_lease"`
+}
+
+// PluginWelcome acknowledges WorkerHello and delivers runtime parameters.
+type PluginWelcome struct {
+	OK                 bool `json:"ok"`
+	ProtocolVersion    int  `json:"protocol_version"`
+	IdleBrowserStopSec int  `json:"idle_browser_stop_sec"`
+	MaxJPEGWidth       int  `json:"max_jpeg_width"`
+}
+
+// RPCResponseEnvelope carries correlated replies for plugin->worker RPC calls.
+type RPCResponseEnvelope struct {
+	OK    bool            `json:"ok"`
+	Error string          `json:"error,omitempty"`
+	Data  json.RawMessage `json:"data,omitempty"`
+}
+
+// OpenURLRequest asks desktop-worker to open a URL in the persistent browser profile.
+type OpenURLRequest struct {
+	URL     string `json:"url"`
+	Browser string `json:"browser,omitempty"`
+}
+
+// OpenURLResponse reports browser launch/open outcome.
+type OpenURLResponse struct {
+	OK      bool   `json:"ok"`
+	Browser string `json:"browser,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	URL     string `json:"url,omitempty"`
+}
+
+// VNCStreamControl opens or closes a multiplexed RFB stream over binary frames.
+type VNCStreamControl struct {
+	Action   string `json:"action"` // "open" | "close"
+	StreamID uint32 `json:"stream_id"`
+	Error    string `json:"error,omitempty"`
+}
 
 // Envelope is the JSON text frame wrapper for all control messages.
 type Envelope struct {
@@ -222,4 +287,21 @@ func MatchHTTPSOrigin(toolbarURL string, allowedURLs []string) bool {
 		}
 	}
 	return false
+}
+
+// IsRFBHumanInput reports whether an RFB client-to-server payload represents deliberate
+// human input (KeyEvent or PointerEvent with a non-zero button mask). Passive hover
+// moves and protocol control frames return false.
+func IsRFBHumanInput(rfb []byte) bool {
+	if len(rfb) == 0 {
+		return false
+	}
+	switch rfb[0] {
+	case 4: // KeyEvent: msgType(1) + downFlag(1) + padding(2) + key(4)
+		return len(rfb) >= 8
+	case 5: // PointerEvent: msgType(1) + buttonMask(1) + x(2) + y(2)
+		return len(rfb) >= 6 && rfb[1] != 0
+	default:
+		return false
+	}
 }

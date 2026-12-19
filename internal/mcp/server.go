@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet-desktop/internal/config"
+	"github.com/bdatdo0601/fleet-desktop/internal/hub"
 	"github.com/bdatdo0601/fleet-desktop/internal/lease"
+	"github.com/bdatdo0601/fleet-desktop/internal/protocol"
 )
 
 const (
@@ -30,10 +32,11 @@ type Backend interface {
 	GrantAuto(ctx context.Context, args map[string]any) (map[string]any, error)
 }
 
-// DefaultBackend wires MCP tools to live config and lease managers for Phase 1.
+// DefaultBackend wires MCP tools to live config, lease, and worker hub managers.
 type DefaultBackend struct {
 	Config  *config.Manager
 	Lease   *lease.Manager
+	Hub     *hub.Hub
 	Version string
 	NowFn   func() time.Time
 }
@@ -48,12 +51,19 @@ func (b *DefaultBackend) now() time.Time {
 // Status returns plugin health, active lease, worker status, and active grants.
 func (b *DefaultBackend) Status(_ context.Context, _, worker string) (map[string]any, error) {
 	cfg := b.Config.Config()
+	connected := false
+	var workers []hub.WorkerInfo
+	if b.Hub != nil {
+		connected = b.Hub.Connected()
+		workers = b.Hub.Workers()
+	}
 	return map[string]any{
 		"ok":               true,
 		"version":          b.Version,
 		"worker":           worker,
-		"worker_connected": false,
-		"phase":            "phase1_scaffold",
+		"worker_connected": connected,
+		"workers":          workers,
+		"phase":            "phase1_live",
 		"lima_instance":    cfg.VM.LimaInstance,
 		"default_browser":  cfg.VM.DefaultBrowser,
 		"default_mode":     cfg.Policy.DefaultMode,
@@ -80,7 +90,7 @@ func (b *DefaultBackend) Resume(_ context.Context, args map[string]any) (map[str
 	return nil, errors.New("not_connected: no desktop-worker is attached yet (Phase 1 scaffold)")
 }
 
-// Stop releases an active agent lease if present and reports idle status.
+// Stop releases an active agent lease if present and broadcasts the idle lease to workers.
 func (b *DefaultBackend) Stop(_ context.Context, _, reason string) (map[string]any, error) {
 	st := b.Lease.State()
 	if st.Owner == lease.OwnerAgent {
@@ -89,24 +99,46 @@ func (b *DefaultBackend) Stop(_ context.Context, _, reason string) (map[string]a
 			return nil, err
 		}
 		st = next
+		if b.Hub != nil {
+			b.Hub.BroadcastLease(st)
+		}
 	}
+	connected := b.Hub != nil && b.Hub.Connected()
 	return map[string]any{
 		"ok":               true,
-		"worker_connected": false,
+		"worker_connected": connected,
 		"reason":           reason,
 		"lease":            st,
 	}, nil
 }
 
-// OpenURL validates inputs and reports not_connected until a worker attaches.
-func (b *DefaultBackend) OpenURL(_ context.Context, rawURL, browser, _ string) (map[string]any, error) {
+// OpenURL validates inputs and dispatches browser.open_url to the connected worker.
+func (b *DefaultBackend) OpenURL(ctx context.Context, rawURL, browser, worker string) (map[string]any, error) {
 	if strings.TrimSpace(rawURL) == "" {
 		return nil, errors.New("url is required")
 	}
 	if browser != "" && browser != "chromium" && browser != "firefox" {
 		return nil, fmt.Errorf("invalid browser %q (expected chromium or firefox)", browser)
 	}
-	return nil, errors.New("not_connected: no desktop-worker is attached yet (Phase 1 scaffold)")
+	if b.Hub == nil || !b.Hub.Connected() {
+		return nil, hub.ErrNoWorker
+	}
+	if browser == "" {
+		browser = b.Config.Config().VM.DefaultBrowser
+	}
+	var resp protocol.OpenURLResponse
+	if err := b.Hub.Call(ctx, worker, protocol.MsgBrowserOpenURL, protocol.OpenURLRequest{
+		URL:     strings.TrimSpace(rawURL),
+		Browser: browser,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":      resp.OK,
+		"browser": resp.Browser,
+		"pid":     resp.PID,
+		"url":     resp.URL,
+	}, nil
 }
 
 // GrantAuto manages user-authorized per-site and timed commit_gate: auto grants.

@@ -76,3 +76,31 @@ func TestMatchHTTPSOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestIsRFBHumanInput(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		rfb  []byte
+		want bool
+	}{
+		{"empty", nil, false},
+		{"set pixel format", []byte{0, 0, 0, 0}, false},
+		{"set encodings", []byte{2, 0, 0, 1}, false},
+		{"framebuffer update request", []byte{3, 1, 0, 0, 0, 0, 5, 0, 3, 32}, false},
+		{"client cut text", []byte{6, 0, 0, 0, 0, 0, 0, 2, 'h', 'i'}, false},
+		{"key event full", []byte{4, 1, 0, 0, 0, 0, 0, 'a'}, true},
+		{"key event truncated", []byte{4, 1, 0, 0, 0}, false},
+		{"pointer hover passive", []byte{5, 0, 0, 100, 0, 200}, false},
+		{"pointer left click", []byte{5, 1, 0, 100, 0, 200}, true},
+		{"pointer scroll wheel", []byte{5, 8, 0, 100, 0, 200}, true},
+		{"pointer event truncated", []byte{5, 1, 0, 100}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsRFBHumanInput(tc.rfb); got != tc.want {
+				t.Fatalf("IsRFBHumanInput(%v) = %v, want %v", tc.rfb, got, tc.want)
+			}
+		})
+	}
+}
