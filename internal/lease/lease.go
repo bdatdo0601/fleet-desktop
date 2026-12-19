@@ -40,6 +40,7 @@ type Manager struct {
 	state     State
 	nowFn     func() time.Time
 	onPreempt func(State)
+	onChange  func(State)
 }
 
 // New creates a Manager starting in the idle state at epoch 0.
@@ -64,6 +65,13 @@ func (m *Manager) SetPreemptHook(fn func(State)) {
 	m.onPreempt = fn
 }
 
+// SetChangeHook registers a callback invoked after any lease state transition.
+func (m *Manager) SetChangeHook(fn func(State)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onChange = fn
+}
+
 // State returns a snapshot of the current lease state.
 func (m *Manager) State() State {
 	m.mu.Lock()
@@ -74,9 +82,10 @@ func (m *Manager) State() State {
 // AcquireAgent transitions idle -> agent and increments the monotonic epoch.
 func (m *Manager) AcquireAgent(runID, reason string) (State, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.state.Owner != OwnerIdle {
-		return m.state, fmt.Errorf("%w by %s (epoch %d)", ErrLeaseBusy, m.state.Owner, m.state.Epoch)
+		st := m.state
+		m.mu.Unlock()
+		return st, fmt.Errorf("%w by %s (epoch %d)", ErrLeaseBusy, st.Owner, st.Epoch)
 	}
 	m.state = State{
 		Epoch:     m.state.Epoch + 1,
@@ -85,7 +94,13 @@ func (m *Manager) AcquireAgent(runID, reason string) (State, error) {
 		Reason:    reason,
 		UpdatedAt: m.nowFn(),
 	}
-	return m.state, nil
+	snap := m.state
+	cb := m.onChange
+	m.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+	return snap, nil
 }
 
 // PreemptHuman unconditionally switches ownership to human, incrementing the epoch.
@@ -98,10 +113,14 @@ func (m *Manager) PreemptHuman(reason string) State {
 		UpdatedAt: m.nowFn(),
 	}
 	snap := m.state
-	cb := m.onPreempt
+	cbPreempt := m.onPreempt
+	cbChange := m.onChange
 	m.mu.Unlock()
-	if cb != nil {
-		cb(snap)
+	if cbPreempt != nil {
+		cbPreempt(snap)
+	}
+	if cbChange != nil {
+		cbChange(snap)
 	}
 	return snap
 }
@@ -109,32 +128,46 @@ func (m *Manager) PreemptHuman(reason string) State {
 // Release transitions the active lease back to idle when the caller holds the current epoch.
 func (m *Manager) Release(epoch uint64) (State, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.state.Epoch != epoch {
-		return m.state, fmt.Errorf("%w: got %d, current %d", ErrEpochMismatch, epoch, m.state.Epoch)
+		st := m.state
+		m.mu.Unlock()
+		return st, fmt.Errorf("%w: got %d, current %d", ErrEpochMismatch, epoch, st.Epoch)
 	}
 	if m.state.Owner == OwnerIdle {
-		return m.state, nil
+		st := m.state
+		m.mu.Unlock()
+		return st, nil
 	}
 	m.state = State{
 		Epoch:     m.state.Epoch + 1,
 		Owner:     OwnerIdle,
 		UpdatedAt: m.nowFn(),
 	}
-	return m.state, nil
+	snap := m.state
+	cb := m.onChange
+	m.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+	return snap, nil
 }
 
 // ForceRelease returns the lease to idle unconditionally (used by explicit admin release controls).
 func (m *Manager) ForceRelease(reason string) State {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.state = State{
 		Epoch:     m.state.Epoch + 1,
 		Owner:     OwnerIdle,
 		Reason:    reason,
 		UpdatedAt: m.nowFn(),
 	}
-	return m.state
+	snap := m.state
+	cb := m.onChange
+	m.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+	return snap
 }
 
 // ValidateAgentEpoch returns nil only when owner is agent and epoch matches the current epoch.

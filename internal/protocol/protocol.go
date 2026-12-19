@@ -34,9 +34,14 @@ const (
 	MsgPluginWelcome  = "plugin.welcome"
 	MsgLeaseUpdate    = "lease.update"
 	MsgVNCStream      = "vnc.stream"
-	MsgBrowserOpenURL = "browser.open_url"
-	MsgWorkerPing     = "worker.ping"
-	MsgRPCResponse    = "rpc.response"
+	MsgBrowserOpenURL   = "browser.open_url"
+	MsgWorkerPing       = "worker.ping"
+	MsgRPCResponse      = "rpc.response"
+	MsgScreenCapture    = "screen.capture"
+	MsgScreenCompileMap = "screen.compile_map"
+	MsgScreenRead       = "screen.read"
+	MsgExecSequence     = "input.exec_sequence"
+	MsgTypeSecret       = "input.type_secret"
 )
 
 // DisplayGeometry describes the virtual X11 display size in pixels.
@@ -93,6 +98,42 @@ type VNCStreamControl struct {
 	Action   string `json:"action"` // "open" | "close"
 	StreamID uint32 `json:"stream_id"`
 	Error    string `json:"error,omitempty"`
+}
+
+// CaptureRequest asks desktop-worker to capture a full or cropped downscaled JPEG frame.
+type CaptureRequest struct {
+	MaxWidth int     `json:"max_width,omitempty"`
+	Quality  int     `json:"quality,omitempty"`
+	Crop     *[4]int `json:"crop,omitempty"`
+}
+
+// CaptureResponse describes the binary JPEG frame emitted alongside the RPC reply.
+type CaptureResponse struct {
+	FrameSeq  uint32          `json:"frame_seq"`
+	FrameHash string          `json:"frame_hash"`
+	Display   DisplayGeometry `json:"display"`
+	BinarySeq uint32          `json:"binary_seq"`
+	Kind      uint8           `json:"kind"`
+}
+
+// CompileMapRequest configures AT-SPI2 HomerowMap extraction.
+type CompileMapRequest struct {
+	IncludeOffscreen bool `json:"include_offscreen,omitempty"`
+	MaxElements      int  `json:"max_elements,omitempty"`
+}
+
+// ReadRequest asks desktop-worker to extract non-password text from a container or page.
+type ReadRequest struct {
+	FrameSeq uint32 `json:"frame_seq,omitempty"`
+	Target   string `json:"target"`
+}
+
+// ReadResponse returns extracted text and the live native toolbar URL.
+type ReadResponse struct {
+	FrameSeq   uint32 `json:"frame_seq"`
+	ToolbarURL string `json:"toolbar_url"`
+	Text       string `json:"text"`
+	Truncated  bool   `json:"truncated"`
 }
 
 // Envelope is the JSON text frame wrapper for all control messages.
@@ -304,4 +345,27 @@ func IsRFBHumanInput(rfb []byte) bool {
 	default:
 		return false
 	}
+}
+
+// StripURLQuery returns the canonical scheme://host[:port] origin for safe audit logging
+// without query tokens, paths, or userinfo. Returns "" if raw cannot be parsed cleanly.
+func StripURLQuery(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	port := u.Port()
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port == "" || (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + port
 }

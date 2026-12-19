@@ -12,7 +12,8 @@
       "HOST": "127.0.0.1",
       "PORT": "18440",
       "DATA_DIR": "${DATA_DIR}",
-      "FLEET_API_URL": "http://127.0.0.1:7443"
+      "FLEET_API_URL": "http://127.0.0.1:7443",
+      "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1"
     }
   },
   "config": {
@@ -37,6 +38,13 @@
         "required": false,
         "concealed": true,
         "description": "Optional 1Password Service Account token scoped strictly to the FleetDesktop vault for Tier 2 blind-fill"
+      },
+      {
+        "env": "OPENROUTER_API_KEY",
+        "field": "openrouter_api_key",
+        "required": false,
+        "concealed": true,
+        "description": "Optional OpenRouter API key for Branch A/C staged Brain planning and Jev decisions"
       }
     ]
   },
@@ -65,6 +73,16 @@
       "optional": true,
       "brew_formula": "lima",
       "help": "Install Lima via Homebrew (`brew install lima`) when hosting the desktop VM on the lighthouse Mac."
+    },
+    {
+      "id": "op",
+      "kind": "binary",
+      "name": "op",
+      "description": "Optional 1Password CLI for Tier 2 origin-bound blind-fill on the macOS host",
+      "os": ["darwin", "linux"],
+      "optional": true,
+      "brew_formula": "1password-cli",
+      "help": "Install 1Password CLI (`brew install --cask 1password-cli`) if enabling OP_DESKTOP_SERVICE_ACCOUNT_TOKEN blind-fill."
     }
   ],
   "skills": [

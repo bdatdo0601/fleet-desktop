@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet-desktop/internal/brain"
 	"github.com/bdatdo0601/fleet-desktop/internal/config"
 	"github.com/bdatdo0601/fleet-desktop/internal/hub"
 	"github.com/bdatdo0601/fleet-desktop/internal/lease"
@@ -32,11 +33,12 @@ type Backend interface {
 	GrantAuto(ctx context.Context, args map[string]any) (map[string]any, error)
 }
 
-// DefaultBackend wires MCP tools to live config, lease, and worker hub managers.
+// DefaultBackend wires MCP tools to live config, lease, worker hub, and staged Brain managers.
 type DefaultBackend struct {
 	Config  *config.Manager
 	Lease   *lease.Manager
 	Hub     *hub.Hub
+	Brain   *brain.Engine
 	Version string
 	NowFn   func() time.Time
 }
@@ -48,8 +50,8 @@ func (b *DefaultBackend) now() time.Time {
 	return time.Now().UTC()
 }
 
-// Status returns plugin health, active lease, worker status, and active grants.
-func (b *DefaultBackend) Status(_ context.Context, _, worker string) (map[string]any, error) {
+// Status returns plugin health, active lease, worker status, recent runs, and active grants.
+func (b *DefaultBackend) Status(_ context.Context, runID, worker string) (map[string]any, error) {
 	cfg := b.Config.Config()
 	connected := false
 	var workers []hub.WorkerInfo
@@ -57,41 +59,99 @@ func (b *DefaultBackend) Status(_ context.Context, _, worker string) (map[string
 		connected = b.Hub.Connected()
 		workers = b.Hub.Workers()
 	}
-	return map[string]any{
+	res := map[string]any{
 		"ok":               true,
 		"version":          b.Version,
 		"worker":           worker,
 		"worker_connected": connected,
 		"workers":          workers,
-		"phase":            "phase1_live",
+		"phase":            "e2e_v1",
 		"lima_instance":    cfg.VM.LimaInstance,
 		"default_browser":  cfg.VM.DefaultBrowser,
 		"default_mode":     cfg.Policy.DefaultMode,
 		"commit_gate":      cfg.Policy.DefaultCommitGate,
 		"lease":            b.Lease.State(),
 		"active_grants":    b.Config.ActiveGrants(b.now()),
-	}, nil
+	}
+	if b.Brain != nil {
+		if strings.TrimSpace(runID) != "" {
+			if rec, ok := b.Brain.GetRun(runID); ok {
+				res["run"] = rec
+			}
+		} else {
+			res["recent_runs"] = b.Brain.ListRuns(5)
+		}
+	}
+	return res, nil
 }
 
-// RunTask returns not_connected until a live desktop-worker attaches.
-func (b *DefaultBackend) RunTask(_ context.Context, args map[string]any) (map[string]any, error) {
+// RunTask executes a staged desktop task through the Brain engine.
+func (b *DefaultBackend) RunTask(ctx context.Context, args map[string]any) (map[string]any, error) {
 	goal := strings.TrimSpace(stringArg(args, "goal"))
 	if goal == "" {
 		return nil, errors.New("goal is required")
 	}
-	return nil, errors.New("not_connected: no desktop-worker is attached yet (Phase 1 scaffold)")
+	if b.Brain == nil || b.Hub == nil || !b.Hub.Connected() {
+		return nil, hub.ErrNoWorker
+	}
+	triggerSource := strings.TrimSpace(stringArg(args, "trigger_source"))
+	if triggerSource == "" {
+		triggerSource = "mcp_direct"
+	}
+	rec, err := b.Brain.StartTask(ctx, brain.TaskRequest{
+		Goal:           goal,
+		StartURL:       stringArg(args, "start_url"),
+		WorkerID:       stringArg(args, "worker"),
+		Mode:           stringArg(args, "mode"),
+		Scope:          stringArg(args, "scope"),
+		CommitGate:     stringArg(args, "commit_gate"),
+		MaxTurns:       intArg(args, "max_turns"),
+		MaxSec:         intArg(args, "max_sec"),
+		AllowedOPItems: stringSliceArg(args, "allowed_op_items"),
+		TriggerSource:  triggerSource,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": rec.Status != "failed", "run": rec}, nil
 }
 
-// Resume returns not_connected until a live desktop-worker attaches.
-func (b *DefaultBackend) Resume(_ context.Context, args map[string]any) (map[string]any, error) {
-	if strings.TrimSpace(stringArg(args, "run_id")) == "" {
+// Resume continues a paused desktop run (paused_otp, paused_commit, or paused_human).
+func (b *DefaultBackend) Resume(ctx context.Context, args map[string]any) (map[string]any, error) {
+	runID := strings.TrimSpace(stringArg(args, "run_id"))
+	if runID == "" {
 		return nil, errors.New("run_id is required")
 	}
-	return nil, errors.New("not_connected: no desktop-worker is attached yet (Phase 1 scaffold)")
+	if b.Brain == nil {
+		return nil, hub.ErrNoWorker
+	}
+	var approved *bool
+	if v, ok := args["approved"].(bool); ok {
+		approved = &v
+	}
+	rec, err := b.Brain.ResumeTask(ctx, brain.ResumeRequest{
+		RunID:      runID,
+		ApprovalID: stringArg(args, "approval_id"),
+		OTPCode:    stringArg(args, "otp_code"),
+		Note:       stringArg(args, "note"),
+		Approved:   approved,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": rec.Status != "failed", "run": rec}, nil
 }
 
-// Stop releases an active agent lease if present and broadcasts the idle lease to workers.
-func (b *DefaultBackend) Stop(_ context.Context, _, reason string) (map[string]any, error) {
+// Stop cancels an active run if present, releases agent lease, and broadcasts idle state.
+func (b *DefaultBackend) Stop(_ context.Context, runID, reason string) (map[string]any, error) {
+	if b.Brain != nil && strings.TrimSpace(runID) != "" {
+		if rec, ok := b.Brain.StopTask(runID, reason); ok {
+			if b.Hub != nil {
+				b.Hub.BroadcastLease(b.Lease.State())
+			}
+			return map[string]any{"ok": true, "run": rec, "lease": b.Lease.State()}, nil
+		}
+	}
 	st := b.Lease.State()
 	if st.Owner == lease.OwnerAgent {
 		next, err := b.Lease.Release(st.Epoch)
@@ -457,6 +517,17 @@ func stringArg(args map[string]any, key string) string {
 		return ""
 	}
 	return v
+}
+
+func intArg(args map[string]any, key string) int {
+	switch v := args[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	default:
+		return 0
+	}
 }
 
 func stringSliceArg(args map[string]any, key string) []string {

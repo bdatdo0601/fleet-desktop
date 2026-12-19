@@ -50,10 +50,10 @@ shellcheck scripts/lima-setup.sh
 
 ## Status
 
-Phase 1 live bring-up is complete:
-- Design spec, Fleet plugin manifest/schema/skill, Lima `vz` config (with reverse loopback forward `127.0.0.1:18440`), and `systemd` units.
-- Zero-dependency RFC 6455 WebSocket layer (`internal/ws`), authenticated worker hub with multiplexed binary VNC streaming (`internal/hub`), and outbound `desktop-worker` daemon (`internal/worker` + `cmd/desktop-worker`).
-- Vendored embedded **noVNC 1.7.0** viewer (`internal/server/novnc`) with clipboard paste helper, live `desktop_open_url` MCP dispatch, and RFB human-input preemptive lease takeover.
-- Multi-arch CI and release bundle packager (`scripts/package-plugin-release.mjs`).
+Phases 1–4 are implemented end-to-end (`v0.1.0`):
+- **Phase 1 (VM & noVNC):** Lima `vz` Debian 12 ARM64 config (`mounts: []`, persistent `fleet-desktop-profiles` disk, reverse loopback forward `127.0.0.1:18440`), `systemd` units, RFC 6455 WebSocket layer (`internal/ws`), authenticated worker hub (`internal/hub`), outbound `desktop-worker` daemon (`internal/worker`), and vendored embedded **noVNC 1.7.0** with RFB human-input takeover.
+- **Phase 2 (AT-SPI2 Homerow & XTest):** Embedded `atspi_dump.py` (reads `toolbar_url` strictly outside `ROLE_DOCUMENT_WEB`, never reads password values), reading-order `HomerowMap` compiler with `3×3` 20%-overlap grid cells, `scrot` JPEG capture + binary frame correlation, and stdin-safe `xdotool` (`XTest`) executor with pre-step liveness checks.
+- **Phase 3 (Staged Brain, Jev & Audit):** Pure-Go OpenRouter client (`internal/llm`), bounded line action parser + hard destructive floor (`internal/brain`), short-circuit gate (`<= 30` named elements), parallel coarse vision, cropped 5×7 bitmap-pill visual fallback (`RenderCroppedBadges`), per-site/timed `commit_gate` auto grants, loop breaker, and redacted audit persistence (`internal/audit`).
+- **Phase 4 (4-Tier Auth Ladder):** Host-only 1Password blind-fill + TOTP (`internal/auth`, `OP_DESKTOP_SERVICE_ACCOUNT_TOKEN` scoped to `FleetDesktop`), origin & role checks on both host and worker, `paused_otp` resume without logging codes, and embedded noVNC as last resort.
 
-Next milestones: AT-SPI2 Homerow compiler + `XTest` dispatch (Phase 2), staged Brain + Jev + SQLite trace store (Phase 3), and 1Password blind-fill + `#chat` OTP relay (Phase 4).
+Next milestone: Phase 5 (`(role, label)` routine caching and standalone `managed` Linux node provisioning guide).

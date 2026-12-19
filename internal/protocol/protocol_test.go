@@ -104,3 +104,23 @@ func TestIsRFBHumanInput(t *testing.T) {
 		})
 	}
 }
+
+func TestStripURLQuery(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"https://resy.com/cities/ny/carbone?token=secret123#frag", "https://resy.com"},
+		{"https://user:pass@Resy.COM:443/login?a=1", "https://resy.com"},
+		{"https://portal.example.com:8443/path?x=1", "https://portal.example.com:8443"},
+		{"http://localhost:8080/test?k=v", "http://localhost:8080"},
+		{"", ""},
+		{"not-a-url", ""},
+	}
+	for _, tc := range tests {
+		if got := StripURLQuery(tc.in); got != tc.want {
+			t.Fatalf("StripURLQuery(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

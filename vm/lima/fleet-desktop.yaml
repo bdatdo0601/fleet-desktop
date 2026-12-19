@@ -43,6 +43,10 @@ provision:
         dbus-x11 \
         at-spi2-core \
         libatk-adaptor \
+        python3-gi \
+        gir1.2-atspi-2.0 \
+        scrot \
+        xdotool \
         tigervnc-standalone-server \
         openbox \
         tint2 \

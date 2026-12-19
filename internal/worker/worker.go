@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bdatdo0601/fleet-desktop/internal/protocol"
@@ -34,6 +35,7 @@ type Config struct {
 	ProfilesDir string
 	BackoffMin  time.Duration
 	BackoffMax  time.Duration
+	OSBackend   OSBackend
 	OpenURLFn   func(ctx context.Context, req protocol.OpenURLRequest) (protocol.OpenURLResponse, error)
 }
 
@@ -59,6 +61,9 @@ func (c *Config) normalize() {
 			host = "desktop-worker"
 		}
 		c.WorkerID = host
+	}
+	if c.OSBackend == nil {
+		c.OSBackend = NewLinuxOSBackend(c.Display)
 	}
 }
 
@@ -106,6 +111,9 @@ type session struct {
 	conn      *ws.Conn
 	leaseMu   sync.RWMutex
 	lease     protocol.LeaseUpdate
+	mapMu     sync.RWMutex
+	lastMap   protocol.HomerowMap
+	frameSeq  atomic.Uint32
 	vncMu     sync.Mutex
 	vncConns  map[uint32]net.Conn
 	writeDone chan struct{}
@@ -180,7 +188,7 @@ func runOnce(ctx context.Context, cfg Config) error {
 		Display:    protocol.DisplayGeometry{Width: 1280, Height: 800},
 		Browsers:   DiscoverBrowsers(),
 		ATSPIReady: probeATSPI(cfg.Display),
-		XTestReady: runtime.GOOS == "linux" && cfg.Display != "",
+		XTestReady: runtime.GOOS == "linux" && cfg.Display != "" && findAnyExecutable("xdotool") != "",
 	})
 	if err := s.sendEnvelope(protocol.Envelope{
 		Type: protocol.MsgWorkerHello,
@@ -255,6 +263,32 @@ func (s *session) handleText(ctx context.Context, raw []byte) {
 			return
 		}
 		s.replyRPC(env.ID, true, "", res)
+	case protocol.MsgScreenCapture:
+		var req protocol.CaptureRequest
+		_ = json.Unmarshal(env.Data, &req)
+		s.handleCapture(ctx, env.ID, req)
+	case protocol.MsgScreenCompileMap:
+		var req protocol.CompileMapRequest
+		_ = json.Unmarshal(env.Data, &req)
+		s.handleCompileMap(ctx, env.ID, req)
+	case protocol.MsgScreenRead:
+		var req protocol.ReadRequest
+		_ = json.Unmarshal(env.Data, &req)
+		s.handleRead(ctx, env.ID, req)
+	case protocol.MsgExecSequence:
+		var req protocol.ExecSequenceRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.replyRPC(env.ID, false, "invalid exec_sequence payload: "+err.Error(), nil)
+			return
+		}
+		s.handleExecSequence(ctx, env.ID, req)
+	case protocol.MsgTypeSecret:
+		var req protocol.TypeSecretRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.replyRPC(env.ID, false, "invalid type_secret payload: "+err.Error(), nil)
+			return
+		}
+		s.handleTypeSecret(ctx, env.ID, req)
 	case protocol.MsgVNCStream:
 		var ctrl protocol.VNCStreamControl
 		if err := json.Unmarshal(env.Data, &ctrl); err != nil {
@@ -272,6 +306,202 @@ func (s *session) handleText(ctx context.Context, raw []byte) {
 			s.closeVNCStream(ctrl.StreamID)
 		}
 	}
+}
+
+func (s *session) handleCapture(ctx context.Context, reqID string, req protocol.CaptureRequest) {
+	jpg, hash, disp, err := s.cfg.OSBackend.Capture(ctx, req)
+	if err != nil {
+		s.replyRPC(reqID, false, err.Error(), nil)
+		return
+	}
+	seq := s.frameSeq.Add(1)
+	kind := protocol.KindScreenJPEG
+	if req.Crop != nil {
+		kind = protocol.KindCropJPEG
+	}
+	frame, err := protocol.EncodeBinaryFrame(kind, float64(time.Now().UnixNano())/1e9, seq, jpg)
+	if err != nil {
+		s.replyRPC(reqID, false, err.Error(), nil)
+		return
+	}
+	if err := s.conn.WriteBinary(frame); err != nil {
+		s.replyRPC(reqID, false, err.Error(), nil)
+		return
+	}
+	s.replyRPC(reqID, true, "", protocol.CaptureResponse{
+		FrameSeq:  seq,
+		FrameHash: hash,
+		Display:   disp,
+		BinarySeq: seq,
+		Kind:      kind,
+	})
+}
+
+func (s *session) handleCompileMap(ctx context.Context, reqID string, req protocol.CompileMapRequest) {
+	seq := s.frameSeq.Add(1)
+	m, err := s.cfg.OSBackend.CompileMap(ctx, seq, "", req)
+	if err != nil {
+		s.replyRPC(reqID, false, err.Error(), nil)
+		return
+	}
+	s.mapMu.Lock()
+	s.lastMap = m
+	s.mapMu.Unlock()
+	s.replyRPC(reqID, true, "", m)
+}
+
+func (s *session) handleRead(ctx context.Context, reqID string, req protocol.ReadRequest) {
+	resp, err := s.cfg.OSBackend.ReadText(ctx, req.Target)
+	if err != nil {
+		s.replyRPC(reqID, false, err.Error(), nil)
+		return
+	}
+	resp.FrameSeq = s.frameSeq.Load()
+	s.replyRPC(reqID, true, "", resp)
+}
+
+func (s *session) checkAgentLease(epoch uint64) string {
+	s.leaseMu.RLock()
+	defer s.leaseMu.RUnlock()
+	if s.lease.Owner == "human" {
+		return "human_takeover"
+	}
+	if s.lease.Owner != "agent" || s.lease.LeaseEpoch != epoch {
+		return "lease_mismatch"
+	}
+	return ""
+}
+
+func (s *session) findElementLocked(tag string) (protocol.Element, bool) {
+	for _, el := range s.lastMap.Elements {
+		if strings.EqualFold(el.Tag, tag) {
+			return el, true
+		}
+	}
+	return protocol.Element{}, false
+}
+
+func (s *session) handleExecSequence(ctx context.Context, reqID string, req protocol.ExecSequenceRequest) {
+	if reason := s.checkAgentLease(req.LeaseEpoch); reason != "" {
+		s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
+			OK:            false,
+			Executed:      0,
+			StoppedReason: reason,
+			NewFrameSeq:   s.frameSeq.Load(),
+		})
+		return
+	}
+	s.mapMu.RLock()
+	curMap := s.lastMap
+	s.mapMu.RUnlock()
+	if req.FrameSeq != 0 && curMap.FrameSeq != req.FrameSeq {
+		s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
+			OK:            false,
+			Executed:      0,
+			StoppedReason: "stale_frame",
+			NewFrameSeq:   curMap.FrameSeq,
+		})
+		return
+	}
+
+	executed := 0
+	for i, step := range req.Steps {
+		if reason := s.checkAgentLease(req.LeaseEpoch); reason != "" {
+			s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
+				OK:            false,
+				Executed:      executed,
+				StoppedReason: reason,
+				NewFrameSeq:   s.frameSeq.Load(),
+			})
+			return
+		}
+		var target *protocol.Element
+		if step.Tag != "" {
+			s.mapMu.RLock()
+			el, ok := s.findElementLocked(step.Tag)
+			s.mapMu.RUnlock()
+			if !ok {
+				s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
+					OK:            false,
+					Executed:      executed,
+					StoppedReason: "node_mismatch",
+					NewFrameSeq:   s.frameSeq.Load(),
+				})
+				return
+			}
+			target = &el
+		}
+
+		// Pre-step liveness check after step 0: abort remaining steps if URL shifted.
+		if i > 0 && curMap.ToolbarURL != "" {
+			if fresh, err := s.cfg.OSBackend.CompileMap(ctx, s.frameSeq.Load(), "", protocol.CompileMapRequest{}); err == nil {
+				if fresh.ToolbarURL != "" && fresh.ToolbarURL != curMap.ToolbarURL {
+					s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
+						OK:            false,
+						Executed:      executed,
+						StoppedReason: "screen_changed",
+						NewFrameSeq:   s.frameSeq.Add(1),
+					})
+					return
+				}
+			}
+		}
+
+		if err := s.cfg.OSBackend.ExecStep(ctx, step, target); err != nil {
+			s.replyRPC(reqID, false, err.Error(), nil)
+			return
+		}
+		executed++
+	}
+
+	s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
+		OK:          true,
+		Executed:    executed,
+		NewFrameSeq: s.frameSeq.Add(1),
+	})
+}
+
+func (s *session) handleTypeSecret(ctx context.Context, reqID string, req protocol.TypeSecretRequest) {
+	val := []byte(req.Value)
+	defer func() {
+		for i := range val {
+			val[i] = 0
+		}
+	}()
+	if reason := s.checkAgentLease(req.LeaseEpoch); reason != "" {
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: reason})
+		return
+	}
+	s.mapMu.RLock()
+	curMap := s.lastMap
+	el, ok := s.findElementLocked(req.Tag)
+	s.mapMu.RUnlock()
+	if req.FrameSeq != 0 && curMap.FrameSeq != req.FrameSeq {
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: "stale_frame"})
+		return
+	}
+	if !ok {
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: "target element not found"})
+		return
+	}
+	if req.ExpectedRole == "password" && el.Role != "password" {
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: "target element is not a password field"})
+		return
+	}
+	if el.Role != "edit" && el.Role != "password" {
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: "target element is not editable"})
+		return
+	}
+	if !protocol.MatchHTTPSOrigin(curMap.ToolbarURL, []string{req.ExpectedOrigin}) {
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: "origin_mismatch"})
+		return
+	}
+	if err := s.cfg.OSBackend.TypeSecret(ctx, el, val); err != nil {
+		// Never echo secret material in RPC errors.
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: "type_secret failed"})
+		return
+	}
+	s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: true})
 }
 
 func (s *session) handleBinary(raw []byte) {

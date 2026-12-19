@@ -13,7 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bdatdo0601/fleet-desktop/internal/audit"
+	"github.com/bdatdo0601/fleet-desktop/internal/auth"
 	"github.com/bdatdo0601/fleet-desktop/internal/config"
+	"github.com/bdatdo0601/fleet-desktop/internal/llm"
 	"github.com/bdatdo0601/fleet-desktop/internal/server"
 )
 
@@ -62,9 +65,27 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
+	var auditStore *audit.Store
+	if dataDir := strings.TrimSpace(os.Getenv("DATA_DIR")); dataDir != "" {
+		auditStore, err = audit.NewStore(filepath.Join(dataDir, "audit"))
+		if err != nil {
+			return err
+		}
+	}
+	var llmClient llm.Provider
+	if apiKey := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); apiKey != "" {
+		llmClient = llm.NewClient(apiKey, os.Getenv("OPENROUTER_BASE_URL"))
+	}
+	var opClient auth.OPClient
+	if opTok := strings.TrimSpace(os.Getenv("OP_DESKTOP_SERVICE_ACCOUNT_TOKEN")); opTok != "" {
+		opClient = auth.NewCLIOPClient(opTok)
+	}
 	addr := listenAddrFromEnv(os.Getenv)
 	handler := server.New(server.Options{
 		Config:      cfgMgr,
+		LLM:         llmClient,
+		OPClient:    opClient,
+		Audit:       auditStore,
 		WorkerToken: os.Getenv("WORKER_TOKEN"),
 		Version:     Version,
 	})

@@ -7,19 +7,24 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bdatdo0601/fleet-desktop/internal/audit"
+	"github.com/bdatdo0601/fleet-desktop/internal/auth"
+	"github.com/bdatdo0601/fleet-desktop/internal/brain"
 	"github.com/bdatdo0601/fleet-desktop/internal/config"
 	"github.com/bdatdo0601/fleet-desktop/internal/hub"
 	"github.com/bdatdo0601/fleet-desktop/internal/lease"
+	"github.com/bdatdo0601/fleet-desktop/internal/llm"
 	"github.com/bdatdo0601/fleet-desktop/internal/mcp"
 	"github.com/bdatdo0601/fleet-desktop/internal/protocol"
 	"github.com/bdatdo0601/fleet-desktop/internal/ws"
 )
 
-// Server serves health, MCP, worker WS, multiplexed noVNC WS, lease control, and the embedded noVNC console.
+// Server serves health, MCP, worker WS, multiplexed noVNC WS, lease control, runs API, and the embedded console.
 type Server struct {
 	cfgMgr    *config.Manager
 	leaseMgr  *lease.Manager
 	hub       *hub.Hub
+	brain     *brain.Engine
 	mcpSrv    *mcp.Server
 	novncSrv  http.Handler
 	version   string
@@ -33,12 +38,15 @@ type Options struct {
 	Config      *config.Manager
 	Lease       *lease.Manager
 	Hub         *hub.Hub
+	LLM         llm.Provider
+	OPClient    auth.OPClient
+	Audit       *audit.Store
 	WorkerToken string
 	Version     string
 	NowFn       func() time.Time
 }
 
-// New constructs a Server with all Phase 1 live routes registered.
+// New constructs a Server with all end-to-end routes registered.
 func New(opts Options) *Server {
 	nowFn := opts.NowFn
 	if nowFn == nil {
@@ -57,10 +65,32 @@ func New(opts Options) *Server {
 			NowFn:       nowFn,
 		})
 	}
+	var bf *auth.BlindFiller
+	if opts.OPClient != nil {
+		bf = &auth.BlindFiller{
+			Client: opts.OPClient,
+			Vault:  opts.Config.Config().Auth.OPVault,
+			Send: func(ctx context.Context, workerID string, req protocol.TypeSecretRequest) (protocol.TypeSecretResponse, error) {
+				var resp protocol.TypeSecretResponse
+				err := workerHub.Call(ctx, workerID, protocol.MsgTypeSecret, req, &resp)
+				return resp, err
+			},
+		}
+	}
+	brainEng := brain.NewEngine(brain.EngineOptions{
+		Config:      opts.Config,
+		Lease:       leaseMgr,
+		Worker:      brain.HubWorkerClient{Hub: workerHub},
+		LLM:         opts.LLM,
+		BlindFiller: bf,
+		Audit:       opts.Audit,
+		NowFn:       nowFn,
+	})
 	backend := &mcp.DefaultBackend{
 		Config:  opts.Config,
 		Lease:   leaseMgr,
 		Hub:     workerHub,
+		Brain:   brainEng,
 		Version: opts.Version,
 		NowFn:   nowFn,
 	}
@@ -68,6 +98,7 @@ func New(opts Options) *Server {
 		cfgMgr:    opts.Config,
 		leaseMgr:  leaseMgr,
 		hub:       workerHub,
+		brain:     brainEng,
 		mcpSrv:    mcp.NewServer(backend, opts.Version),
 		novncSrv:  newNoVNCHandler(),
 		version:   opts.Version,
@@ -82,6 +113,9 @@ func New(opts Options) *Server {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /api/status", s.handleStatus)
+	s.mux.HandleFunc("GET /api/runs", s.handleListRuns)
+	s.mux.HandleFunc("POST /api/runs/{id}/resume", s.handleResumeRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/stop", s.handleStopRun)
 	s.mux.HandleFunc("POST /api/lease/takeover", s.handleLeaseTakeover)
 	s.mux.HandleFunc("POST /api/lease/release", s.handleLeaseRelease)
 	s.mux.HandleFunc("POST /api/browser/open", s.handleBrowserOpen)
@@ -122,7 +156,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"version":          s.version,
-		"phase":            "phase1_live",
+		"phase":            "e2e_v1",
 		"worker_connected": s.hub.Connected(),
 		"workers":          s.hub.Workers(),
 		"lima_instance":    cfg.VM.LimaInstance,
@@ -132,7 +166,37 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"op_vault":         cfg.Auth.OPVault,
 		"lease":            s.leaseMgr.State(),
 		"active_grants":    s.cfgMgr.ActiveGrants(now),
+		"recent_runs":      s.brain.ListRuns(10),
 	})
+}
+
+func (s *Server) handleListRuns(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "runs": s.brain.ListRuns(50)})
+}
+
+func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
+	var req brain.ResumeRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req)
+	}
+	req.RunID = r.PathValue("id")
+	rec, err := s.brain.ResumeTask(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "run": rec})
+}
+
+func (s *Server) handleStopRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.brain.StopTask(id, "admin UI stop")
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "run not found"})
+		return
+	}
+	s.hub.BroadcastLease(s.leaseMgr.State())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "run": rec})
 }
 
 func (s *Server) handleLeaseTakeover(w http.ResponseWriter, r *http.Request) {
@@ -286,11 +350,11 @@ const indexHTML = `<!doctype html>
     button:hover { background: #2a303d; }
     .spacer { flex: 1 1 auto; }
     #screen { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; background: #090b0f; overflow: hidden; }
-    #grants-panel {
+    #drawer {
       display: none; padding: 0.6rem 0.75rem; background: #14171f;
-      border-top: 1px solid #2b303c; font-size: 0.8rem; max-height: 160px; overflow: auto;
+      border-top: 1px solid #2b303c; font-size: 0.8rem; max-height: 220px; overflow: auto;
     }
-    #grants-panel.open { display: block; }
+    #drawer.open { display: block; }
     pre { margin: 0.25rem 0 0; font-family: ui-monospace, SFMono-Regular, monospace; }
     #placeholder { color: #8c95a6; text-align: center; padding: 1.5rem; }
   </style>
@@ -308,15 +372,15 @@ const indexHTML = `<!doctype html>
     <input id="clip-text" type="text" placeholder="Paste clipboard / OTP" size="18">
     <button id="btn-clip" type="button">Send</button>
     <span class="spacer"></span>
-    <button id="btn-grants" type="button">Grants</button>
+    <button id="btn-drawer" type="button">Runs & Grants</button>
   </header>
   <main id="screen">
     <div id="placeholder">Click <strong>Connect VNC</strong> once <code>desktop-worker</code> is connected.</div>
   </main>
-  <section id="grants-panel">
-    <strong>Active Auto Grants</strong>
-    <span id="meta"></span>
-    <pre id="grants">[]</pre>
+  <section id="drawer">
+    <strong id="meta"></strong>
+    <div style="margin-top:0.5rem"><strong>Recent Runs</strong><pre id="runs">[]</pre></div>
+    <div style="margin-top:0.5rem"><strong>Active Auto Grants</strong><pre id="grants">[]</pre></div>
   </section>
   <script type="module">
     import RFB from "/novnc/core/rfb.js";
@@ -339,8 +403,9 @@ const indexHTML = `<!doctype html>
         lp.className = data.lease.owner === "human" ? "pill human" : (data.lease.owner === "agent" ? "pill agent" : "pill");
 
         document.getElementById("meta").textContent =
-          " — VM: " + data.lima_instance + " | Browser: " + data.default_browser +
+          "VM: " + data.lima_instance + " | Browser: " + data.default_browser +
           " | Mode: " + data.default_mode + " | Commit gate: " + data.commit_gate;
+        document.getElementById("runs").textContent = JSON.stringify(data.recent_runs || [], null, 2);
         document.getElementById("grants").textContent = JSON.stringify(data.active_grants || [], null, 2);
       } catch (_err) {
         // Keep polling gracefully.
@@ -404,8 +469,8 @@ const indexHTML = `<!doctype html>
       rfb.clipboardPasteFrom(el.value);
       el.value = "";
     });
-    document.getElementById("btn-grants").addEventListener("click", () => {
-      document.getElementById("grants-panel").classList.toggle("open");
+    document.getElementById("btn-drawer").addEventListener("click", () => {
+      document.getElementById("drawer").classList.toggle("open");
     });
 
     refresh();

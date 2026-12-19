@@ -102,6 +102,10 @@ type workerConn struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan protocol.RPCResponseEnvelope
 
+	capMu   sync.Mutex
+	capBuf  map[uint32][]byte
+	capWait map[uint32]chan []byte
+
 	vncMu      sync.Mutex
 	vncStreams map[uint32]*VNCStream
 }
@@ -121,6 +125,14 @@ func (w *workerConn) failAllPending() {
 		close(ch)
 	}
 	w.pendingMu.Unlock()
+
+	w.capMu.Lock()
+	for seq, ch := range w.capWait {
+		delete(w.capWait, seq)
+		close(ch)
+	}
+	w.capBuf = make(map[uint32][]byte)
+	w.capMu.Unlock()
 
 	w.vncMu.Lock()
 	streams := make([]*VNCStream, 0, len(w.vncStreams))
@@ -206,7 +218,7 @@ func New(opts Options) *Hub {
 		workers:  make(map[string]*workerConn),
 	}
 	if opts.Lease != nil {
-		opts.Lease.SetPreemptHook(func(st lease.State) {
+		opts.Lease.SetChangeHook(func(st lease.State) {
 			h.BroadcastLease(st)
 		})
 	}
@@ -300,6 +312,8 @@ func (h *Hub) ServeWorkerWS(w http.ResponseWriter, r *http.Request) {
 		hub:        h,
 		done:       make(chan struct{}),
 		pending:    make(map[string]chan protocol.RPCResponseEnvelope),
+		capBuf:     make(map[uint32][]byte),
+		capWait:    make(map[uint32]chan []byte),
 		vncStreams: make(map[uint32]*VNCStream),
 	}
 
@@ -443,24 +457,79 @@ func (h *Hub) handleTextFrame(wc *workerConn, raw []byte) {
 
 func (h *Hub) handleBinaryFrame(wc *workerConn, raw []byte) {
 	kind, _, seq, payload, err := protocol.DecodeBinaryFrame(raw)
-	if err != nil || kind != protocol.KindVNCServer {
+	if err != nil {
 		return
 	}
-	wc.vncMu.Lock()
-	st, ok := wc.vncStreams[seq]
-	if ok {
+	switch kind {
+	case protocol.KindScreenJPEG, protocol.KindCropJPEG:
 		buf := make([]byte, len(payload))
 		copy(buf, payload)
-		st.closeMu.Lock()
-		if !st.closed {
-			select {
-			case st.recvCh <- buf:
-			default:
+		wc.capMu.Lock()
+		if ch, waiting := wc.capWait[seq]; waiting {
+			delete(wc.capWait, seq)
+			ch <- buf
+			close(ch)
+		} else {
+			if len(wc.capBuf) >= 8 {
+				for k := range wc.capBuf {
+					delete(wc.capBuf, k)
+					break
+				}
 			}
+			wc.capBuf[seq] = buf
 		}
-		st.closeMu.Unlock()
+		wc.capMu.Unlock()
+	case protocol.KindVNCServer:
+		wc.vncMu.Lock()
+		st, ok := wc.vncStreams[seq]
+		if ok {
+			buf := make([]byte, len(payload))
+			copy(buf, payload)
+			st.closeMu.Lock()
+			if !st.closed {
+				select {
+				case st.recvCh <- buf:
+				default:
+				}
+			}
+			st.closeMu.Unlock()
+		}
+		wc.vncMu.Unlock()
 	}
-	wc.vncMu.Unlock()
+}
+
+// CaptureScreen executes screen.capture and returns both metadata and the correlated JPEG bytes.
+func (h *Hub) CaptureScreen(ctx context.Context, workerID string, req protocol.CaptureRequest) (*protocol.CaptureResponse, []byte, error) {
+	wc, err := h.selectWorker(workerID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var resp protocol.CaptureResponse
+	if err := h.Call(ctx, wc.info.WorkerID, protocol.MsgScreenCapture, req, &resp); err != nil {
+		return nil, nil, err
+	}
+	wc.capMu.Lock()
+	if buf, ok := wc.capBuf[resp.BinarySeq]; ok {
+		delete(wc.capBuf, resp.BinarySeq)
+		wc.capMu.Unlock()
+		return &resp, buf, nil
+	}
+	ch := make(chan []byte, 1)
+	wc.capWait[resp.BinarySeq] = ch
+	wc.capMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		wc.capMu.Lock()
+		delete(wc.capWait, resp.BinarySeq)
+		wc.capMu.Unlock()
+		return nil, nil, ctx.Err()
+	case buf, ok := <-ch:
+		if !ok {
+			return nil, nil, ErrWorkerClosed
+		}
+		return &resp, buf, nil
+	}
 }
 
 // BroadcastLease pushes a lease.update message to every connected worker.
