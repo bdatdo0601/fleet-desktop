@@ -639,7 +639,7 @@ func chromiumArgs(profileDir, targetURL string) []string {
 	}
 }
 
-func launchBrowserURL(_ context.Context, cfg Config, req protocol.OpenURLRequest) (protocol.OpenURLResponse, error) {
+func launchBrowserURL(ctx context.Context, cfg Config, req protocol.OpenURLRequest) (protocol.OpenURLResponse, error) {
 	targetURL, err := validateBrowserURL(req.URL)
 	if err != nil {
 		return protocol.OpenURLResponse{}, err
@@ -664,7 +664,15 @@ func launchBrowserURL(_ context.Context, cfg Config, req protocol.OpenURLRequest
 		if err := os.MkdirAll(profileDir, 0o700); err != nil {
 			return protocol.OpenURLResponse{}, err
 		}
-		args = chromiumArgs(profileDir, targetURL)
+		pid, _, err := openChromium(ctx, cfg.Display, profileDir, targetURL, chromiumOps{
+			findPID:  findChromiumPID,
+			navigate: navigateChromiumTab,
+			launch:   func(a []string) (int, error) { return startProcess(bin, a, env) },
+		})
+		if err != nil {
+			return protocol.OpenURLResponse{}, fmt.Errorf("launch %s: %w", browser, err)
+		}
+		return protocol.OpenURLResponse{OK: true, Browser: browser, PID: pid, URL: targetURL}, nil
 	case "firefox":
 		bin = findAnyExecutable("firefox-esr", "firefox")
 		if bin == "" {
@@ -683,12 +691,20 @@ func launchBrowserURL(_ context.Context, cfg Config, req protocol.OpenURLRequest
 		return protocol.OpenURLResponse{}, fmt.Errorf("unsupported browser %q (expected chromium or firefox)", browser)
 	}
 
+	pid, err := startProcess(bin, args, env)
+	if err != nil {
+		return protocol.OpenURLResponse{}, fmt.Errorf("launch %s: %w", browser, err)
+	}
+	return protocol.OpenURLResponse{OK: true, Browser: browser, PID: pid, URL: targetURL}, nil
+}
+
+// startProcess starts bin detached from the RPC and reaps it in the background.
+func startProcess(bin string, args, env []string) (int, error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Env = env
 	if err := cmd.Start(); err != nil {
-		return protocol.OpenURLResponse{}, fmt.Errorf("launch %s: %w", browser, err)
+		return 0, err
 	}
-	pid := cmd.Process.Pid
 	go func() { _ = cmd.Wait() }()
-	return protocol.OpenURLResponse{OK: true, Browser: browser, PID: pid, URL: targetURL}, nil
+	return cmd.Process.Pid, nil
 }

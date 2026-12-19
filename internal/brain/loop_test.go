@@ -174,3 +174,27 @@ func TestLoopRecordsParseErrorForInvalidPlan(t *testing.T) {
 		t.Fatalf("placeholder click must not run, execs = %+v", w.execs)
 	}
 }
+
+func TestLoopReportsWorkerExecStopToPlanner(t *testing.T) {
+	t.Parallel()
+	w := &fakeWorker{maps: loginMaps(), stopReason: "node_mismatch"}
+	m := &fakeLLM{textReplies: []string{"click B22\nwait settle", `done "gave up"`}}
+	sleeps := 0
+	rec, err := newLoopEngine(t, w, m, &sleeps).StartTask(context.Background(), TaskRequest{Goal: "Open sign in", TriggerSource: "direct_chat"})
+	if err != nil || rec.Status != "done" {
+		t.Fatalf("run = (%+v, %v), want done", rec, err)
+	}
+	const want = "exec stopped: node_mismatch after 0 of 2 steps"
+	found := false
+	for _, st := range rec.Steps {
+		if st.ActionSummary == want && st.Verdict == config.VerdictBlock {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("steps = %+v, want blocked %q step", rec.Steps, want)
+	}
+	if len(m.prompts) != 2 || !strings.Contains(m.prompts[1], "turn 1: "+want+" (a target tag is not on the current screen)") {
+		t.Fatalf("turn 2 prompt must report the stop, got %q", m.prompts)
+	}
+}

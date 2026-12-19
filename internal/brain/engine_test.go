@@ -20,6 +20,7 @@ type fakeWorker struct {
 	maps         []protocol.HomerowMap
 	mapIdx       int
 	execs        []protocol.ExecSequenceRequest
+	stopReason   string
 	typedSecrets []protocol.TypeSecretRequest
 }
 
@@ -50,6 +51,9 @@ func (f *fakeWorker) ExecSequence(_ context.Context, _ string, req protocol.Exec
 	f.mu.Lock()
 	f.execs = append(f.execs, req)
 	f.mu.Unlock()
+	if f.stopReason != "" {
+		return protocol.ExecSequenceResponse{OK: false, Executed: 0, StoppedReason: f.stopReason, NewFrameSeq: req.FrameSeq}, nil
+	}
 	return protocol.ExecSequenceResponse{OK: true, Executed: len(req.Steps), NewFrameSeq: req.FrameSeq + 1}, nil
 }
 

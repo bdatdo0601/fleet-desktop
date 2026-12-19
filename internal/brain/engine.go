@@ -499,10 +499,21 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 		}
 
 		var batchSteps []protocol.ExecStep
+		// noteStop records a worker stop (missing target, stale frame, navigation) in the audit
+		// trail and in the planner history, so the next turn knows the steps did not all run.
+		noteStop := func(resp protocol.ExecSequenceResponse, total int) {
+			if resp.StoppedReason == "" || resp.StoppedReason == "human_takeover" {
+				return
+			}
+			summary := fmt.Sprintf("exec stopped: %s after %d of %d steps", resp.StoppedReason, resp.Executed, total)
+			e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, summary, config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
+			rc.rememberNote(fmt.Sprintf("turn %d: %s (%s)", turn, summary, stopReasonHint(resp.StoppedReason)))
+		}
 		flushBatch := func() error {
 			if len(batchSteps) == 0 {
 				return nil
 			}
+			total := len(batchSteps)
 			execResp, eErr := e.worker.ExecSequence(ctx, rc.req.WorkerID, protocol.ExecSequenceRequest{
 				FrameSeq:   hmap.FrameSeq,
 				LeaseEpoch: rc.record.LeaseEpoch,
@@ -515,6 +526,7 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			if execResp.StoppedReason == "human_takeover" {
 				return errors.New("human_takeover")
 			}
+			noteStop(execResp, total)
 			return nil
 		}
 
@@ -695,6 +707,7 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			if execResp.StoppedReason == "human_takeover" {
 				return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
 			}
+			noteStop(execResp, len(batchSteps))
 		}
 	}
 
@@ -843,9 +856,30 @@ func (rc *runContext) remember(turn int, a Action, target *protocol.Element) {
 		}
 		entry += fmt.Sprintf(" (%s %q)", target.Role, name)
 	}
-	rc.history = append(rc.history, entry)
+	rc.rememberNote(entry)
+}
+
+// rememberNote records an engine observation (not a planner action) in the planner history.
+func (rc *runContext) rememberNote(note string) {
+	rc.history = append(rc.history, note)
 	if len(rc.history) > maxHistory {
 		rc.history = rc.history[len(rc.history)-maxHistory:]
+	}
+}
+
+// stopReasonHint explains a worker ExecSequence stop reason to the planner.
+func stopReasonHint(reason string) string {
+	switch reason {
+	case "node_mismatch":
+		return "a target tag is not on the current screen"
+	case "stale_frame":
+		return "the screen changed before the steps ran"
+	case "screen_changed":
+		return "the page navigated during the steps"
+	case "lease_mismatch":
+		return "the desktop lease changed"
+	default:
+		return "the worker stopped the steps"
 	}
 }
 
