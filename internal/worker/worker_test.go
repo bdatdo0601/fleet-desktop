@@ -263,3 +263,22 @@ func TestWorkerConnectsHandlesOpenURLAndVNCRelay(t *testing.T) {
 		t.Fatal("timed out waiting for RFB echo")
 	}
 }
+
+func TestChromiumArgsKeepAccessibilityAndHideCrashBubble(t *testing.T) {
+	t.Parallel()
+	args := chromiumArgs("/var/lib/fleet-desktop/profiles/chromium", "https://resy.com")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--force-renderer-accessibility", "--hide-crash-restore-bubble", "--user-data-dir=/var/lib/fleet-desktop/profiles/chromium"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("chromiumArgs = %q, missing %s", args, want)
+		}
+	}
+	for _, banned := range []string{"--enable-automation", "--remote-debugging-port"} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("chromiumArgs = %q, must not contain %s", args, banned)
+		}
+	}
+	if args[len(args)-1] != "https://resy.com" {
+		t.Fatalf("URL must be the last argument, got %q", args)
+	}
+}

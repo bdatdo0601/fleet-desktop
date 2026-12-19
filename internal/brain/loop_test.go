@@ -66,6 +66,9 @@ func TestLoopDefersDoneUntilClickIsObserved(t *testing.T) {
 	if len(m.prompts) != 2 || !strings.Contains(m.prompts[1], `E1 edit "Email"`) {
 		t.Fatalf("turn 2 prompt must show the post-click screen, got %q", m.prompts)
 	}
+	if !strings.Contains(m.prompts[1], "PreviousActions:\nturn 1: click B22 (button \"Log in\")") {
+		t.Fatalf("turn 2 prompt must list the turn-1 click, got %q", m.prompts[1])
+	}
 	if len(w.execs) != 1 || len(w.execs[0].Steps) != 2 || w.execs[0].Steps[0].Tag != "B22" {
 		t.Fatalf("execs = %+v, want one click B22 + wait batch", w.execs)
 	}

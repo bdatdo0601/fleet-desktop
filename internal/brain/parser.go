@@ -139,7 +139,11 @@ func parseOneLine(line string) (Action, error) {
 				a.Pct = n
 			}
 		}
-	case "open", "locate_visual", "need_human", "confirm_commit", "done":
+	case "done":
+		if len(tokens) >= 2 {
+			a.Text = tokens[1]
+		}
+	case "open", "locate_visual", "need_human", "confirm_commit":
 		if len(tokens) < 2 {
 			return Action{}, fmt.Errorf("%s requires quoted argument", verb)
 		}

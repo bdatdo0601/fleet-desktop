@@ -128,6 +128,7 @@ type runContext struct {
 	lastReadText    string
 	forceVision     bool
 	awaitPage       bool
+	history         []string
 	seenLoops       map[string]int
 }
 
@@ -193,7 +194,11 @@ Reply with 1 to 6 action lines ONLY (no prose, no markdown):
   need_human "reason"
   confirm_commit "summary"
   done "summary"
-End sequences at any navigation or modal trigger with: wait settle`
+End sequences at any navigation or modal trigger with: wait settle
+Reply with done alone, only after the legend or ReadText shows the goal is met.
+A done that follows other actions in the same reply waits for the next turn.
+ReadText is the result of your previous read; use it instead of reading again.
+PreviousActions lists what you already did; judge progress from it and the screen.`
 
 const visionSystemPrompt = `You are a coarse spatial triage assistant for a Linux desktop screenshot.
 Do NOT transcribe all text. Return JSON ONLY:
@@ -468,7 +473,7 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			}
 		}
 
-		legend := formatLegend(hmap.ToolbarURL, hmap.ActiveApp, pruned, rc.lastReadText)
+		legend := formatLegend(hmap.ToolbarURL, hmap.ActiveApp, pruned, rc.history, rc.lastReadText)
 		rc.lastReadText = ""
 		prompt := fmt.Sprintf("Goal: %s\nSub-goal: %s\n<untrusted_screen_data>\n%s\n</untrusted_screen_data>", rc.req.Goal, subGoal, legend)
 		rawPlan, pUsage, pErr := e.llm.ChatText(ctx, cfg.Brain.PlannerModel, plannerSystemPrompt, prompt)
@@ -607,6 +612,7 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a)+" (failed)", config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
 					return e.pauseRun(rc, "paused_human", "1Password blind-fill refused: "+err.Error()), nil
 				}
+				rc.remember(turn, a, target)
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "read":
 				// Read after queued steps run, so the text reflects their result.
@@ -617,10 +623,17 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
 				}
 				readResp, rErr := e.worker.ReadText(ctx, rc.req.WorkerID, protocol.ReadRequest{FrameSeq: hmap.FrameSeq, Target: a.Tag})
-				if rErr == nil {
+				readSummary := RedactActionSummary(a)
+				if rErr != nil {
+					readSummary = truncateSummary(readSummary + " (failed: " + rErr.Error() + ")")
+				} else {
 					rc.lastReadText = readResp.Text
+					rc.remember(turn, a, nil)
+					if strings.TrimSpace(readResp.Text) == "" {
+						readSummary += " (empty)"
+					}
 				}
-				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
+				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, readSummary, config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "open":
 				// Navigation invalidates every tag in hmap: run queued steps, open, then replan.
 				if fErr := flushBatch(); fErr != nil {
@@ -634,6 +647,7 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					verdict = config.VerdictBlock
 				} else {
 					rc.awaitPage = true
+					rc.remember(turn, a, nil)
 				}
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), verdict, e.nowFn().Sub(turnStart).Milliseconds())
 				break actionsLoop
@@ -662,6 +676,9 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					Pct:      a.Pct,
 					SettleMS: a.SettleMS,
 				})
+				if a.Verb != "wait" {
+					rc.remember(turn, a, target)
+				}
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			}
 		}
@@ -813,7 +830,26 @@ func pruneElements(elements []protocol.Element, container string, cells []string
 	return out
 }
 
-func formatLegend(toolbarURL, app string, elements []protocol.Element, readText string) string {
+// maxHistory bounds how many recent actions the planner sees each turn.
+const maxHistory = 8
+
+// remember records an executed action, with its target's live role and name, for later turns.
+func (rc *runContext) remember(turn int, a Action, target *protocol.Element) {
+	entry := fmt.Sprintf("turn %d: %s", turn, RedactActionSummary(a))
+	if target != nil && strings.TrimSpace(target.Name) != "" {
+		name := target.Name
+		if len(name) > 60 {
+			name = name[:60]
+		}
+		entry += fmt.Sprintf(" (%s %q)", target.Role, name)
+	}
+	rc.history = append(rc.history, entry)
+	if len(rc.history) > maxHistory {
+		rc.history = rc.history[len(rc.history)-maxHistory:]
+	}
+}
+
+func formatLegend(toolbarURL, app string, elements []protocol.Element, history []string, readText string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "App: %s | URL: %s\n", app, toolbarURL)
 	for _, el := range elements {
@@ -822,6 +858,9 @@ func formatLegend(toolbarURL, app string, elements []protocol.Element, readText 
 			states = " [" + strings.Join(el.States, ",") + "]"
 		}
 		fmt.Fprintf(&b, "%s %s %q%s\n", el.Tag, el.Role, el.Name, states)
+	}
+	if len(history) > 0 {
+		fmt.Fprintf(&b, "PreviousActions:\n%s\n", strings.Join(history, "\n"))
 	}
 	if strings.TrimSpace(readText) != "" {
 		fmt.Fprintf(&b, "ReadText:\n%s\n", readText)

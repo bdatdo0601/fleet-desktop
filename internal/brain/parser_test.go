@@ -72,3 +72,11 @@ func TestParseActionsRejectsPlaceholdersAndProseOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestParseActionsAcceptsBareDone(t *testing.T) {
+	t.Parallel()
+	actions, err := ParseActions("done")
+	if err != nil || len(actions) != 1 || actions[0].Verb != "done" || actions[0].Text != "" {
+		t.Fatalf("ParseActions(done) = (%+v, %v), want one done with empty summary", actions, err)
+	}
+}
