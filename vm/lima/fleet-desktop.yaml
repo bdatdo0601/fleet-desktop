@@ -1,0 +1,73 @@
+# Lima VM configuration for fleet-desktop (M1/Apple Silicon host, Debian 12 ARM64).
+# Requires: brew install lima
+vmType: vz
+os: Linux
+arch: aarch64
+
+images:
+  - location: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-arm64.qcow2"
+    arch: "aarch64"
+
+cpus: 4
+memory: "4GiB"
+disk: "20GiB"
+
+# Security invariant: zero host home, vault, or credential mounts inside the VM.
+mounts: []
+
+# Separate persistent data disk so rebuilding the base Debian image preserves browser cookies.
+additionalDisks:
+  - name: "fleet-desktop-profiles"
+    format: true
+
+# Disable automatic host port forwarding; the worker connects outbound to the plugin WebSocket.
+portForwards:
+  - ignore: true
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        dbus-x11 \
+        at-spi2-core \
+        libatk-adaptor \
+        tigervnc-standalone-server \
+        openbox \
+        tint2 \
+        x11-utils \
+        chromium \
+        firefox-esr \
+        fonts-noto \
+        fonts-noto-color-emoji
+
+      if ! id -u fleetdesktop >/dev/null 2>&1; then
+        useradd -m -s /bin/bash fleetdesktop
+      fi
+
+      mkdir -p /etc/fleet-desktop /var/lib/fleet-desktop/profiles
+      if mountpoint -q /mnt/lima-fleet-desktop-profiles 2>/dev/null; then
+        mkdir -p /mnt/lima-fleet-desktop-profiles/chromium /mnt/lima-fleet-desktop-profiles/firefox
+        chown -R fleetdesktop:fleetdesktop /mnt/lima-fleet-desktop-profiles
+      fi
+      chown -R fleetdesktop:fleetdesktop /var/lib/fleet-desktop
+
+      install -d -o fleetdesktop -g fleetdesktop /home/fleetdesktop/.config/openbox
+      cat > /home/fleetdesktop/.config/openbox/rc.xml <<'EOF'
+      <?xml version="1.0" encoding="UTF-8"?>
+      <openbox_config xmlns="http://openbox.org/3.4/rc">
+        <applications>
+          <application type="normal">
+            <maximized>yes</maximized>
+            <decor>yes</decor>
+          </application>
+        </applications>
+      </openbox_config>
+      EOF
+      chown fleetdesktop:fleetdesktop /home/fleetdesktop/.config/openbox/rc.xml

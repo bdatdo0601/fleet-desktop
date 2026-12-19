@@ -1,0 +1,73 @@
+{
+  "name": "fleet-desktop",
+  "version": "0.1.0",
+  "description": "Isolated Linux desktop computer-use worker (Lima Debian VM, AT-SPI2 Homerow targeting, 1Password blind-fill, embedded noVNC)",
+  "source": "github:bdatdo0601/fleet-desktop",
+  "auto_update": true,
+  "service": {
+    "upstream": "http://127.0.0.1:18440",
+    "health": "/healthz",
+    "command": ["./runtime/fleet-desktop", "serve"],
+    "env": {
+      "HOST": "127.0.0.1",
+      "PORT": "18440",
+      "DATA_DIR": "${DATA_DIR}",
+      "FLEET_API_URL": "http://127.0.0.1:7443"
+    }
+  },
+  "config": {
+    "schema": "schemas/config.schema.json",
+    "reload_url": "http://127.0.0.1:18440/internal/config-reload"
+  },
+  "secrets": {
+    "vault": "FleetAgent",
+    "item": "plugin-fleet-desktop",
+    "fields": [
+      {
+        "env": "WORKER_TOKEN",
+        "field": "worker_token",
+        "required": true,
+        "generate": "hex32",
+        "concealed": true,
+        "description": "Shared bearer token authenticating desktop-worker outbound WebSocket"
+      },
+      {
+        "env": "OP_DESKTOP_SERVICE_ACCOUNT_TOKEN",
+        "field": "op_desktop_service_account_token",
+        "required": false,
+        "concealed": true,
+        "description": "Optional 1Password Service Account token scoped strictly to the FleetDesktop vault for Tier 2 blind-fill"
+      }
+    ]
+  },
+  "edge": {
+    "subdomain": "desktop",
+    "exposure": "admin_only",
+    "allow_parent_domain_framing": true,
+    "auth": {
+      "mode": "none"
+    }
+  },
+  "mcp": {
+    "url": "http://127.0.0.1:18440/mcp",
+    "transport": "streamable-http",
+    "exposure": "personal_devices",
+    "load_mode": "on_demand",
+    "approval_policy": "none"
+  },
+  "prerequisites": [
+    {
+      "id": "lima",
+      "kind": "binary",
+      "name": "limactl",
+      "description": "Lima VM manager (Apple Virtualization.framework) for hosting the Debian desktop VM on macOS",
+      "os": ["darwin"],
+      "optional": true,
+      "brew_formula": "lima",
+      "help": "Install Lima via Homebrew (`brew install lima`) when hosting the desktop VM on the lighthouse Mac."
+    }
+  ],
+  "skills": [
+    "./skills/fleet-desktop"
+  ]
+}

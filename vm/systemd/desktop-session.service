@@ -1,0 +1,20 @@
+[Unit]
+Description=Openbox + AT-SPI2 desktop session for fleet-desktop
+After=xvnc.service
+Requires=xvnc.service
+
+[Service]
+Type=simple
+User=fleetdesktop
+Group=fleetdesktop
+Environment=HOME=/home/fleetdesktop
+Environment=DISPLAY=:1
+Environment=NO_AT_BRIDGE=0
+Environment=GTK_MODULES=gail:atk-bridge
+Environment=ACCESSIBILITY_ENABLED=1
+ExecStart=/usr/bin/dbus-run-session -- /bin/sh -c '/usr/libexec/at-spi-bus-launcher --launch-immediately & tint2 & exec openbox-session'
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

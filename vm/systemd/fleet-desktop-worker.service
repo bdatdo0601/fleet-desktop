@@ -1,0 +1,18 @@
+[Unit]
+Description=Fleet Desktop worker daemon (outbound WS + AT-SPI2 + XTest)
+After=network-online.target desktop-session.service
+Wants=network-online.target desktop-session.service
+
+[Service]
+Type=simple
+User=fleetdesktop
+Group=fleetdesktop
+Environment=HOME=/home/fleetdesktop
+Environment=DISPLAY=:1
+EnvironmentFile=-/etc/fleet-desktop/worker.env
+ExecStart=/usr/local/bin/desktop-worker run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

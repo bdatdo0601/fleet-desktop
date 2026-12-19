@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fleet Desktop Configuration",
+  "description": "Configuration for the fleet-desktop isolated Linux computer-use plugin.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "vm": {
+      "type": "object",
+      "title": "Virtual Machine & Browser",
+      "description": "Controls Lima VM naming, default browser, display geometry, and idle browser teardown.",
+      "additionalProperties": false,
+      "properties": {
+        "limaInstance": {
+          "type": "string",
+          "title": "Lima Instance Name",
+          "default": "fleet-desktop"
+        },
+        "defaultBrowser": {
+          "type": "string",
+          "title": "Default Browser",
+          "enum": ["chromium", "firefox"],
+          "default": "chromium"
+        },
+        "idleBrowserStopSeconds": {
+          "type": "integer",
+          "title": "Idle Browser Stop Timeout (Seconds)",
+          "minimum": 0,
+          "default": 600
+        },
+        "displayWidth": {
+          "type": "integer",
+          "title": "Display Width (px)",
+          "minimum": 640,
+          "maximum": 3840,
+          "default": 1280
+        },
+        "displayHeight": {
+          "type": "integer",
+          "title": "Display Height (px)",
+          "minimum": 480,
+          "maximum": 2160,
+          "default": 800
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "title": "Safety & Auto-Grant Policy",
+      "description": "Controls default execution mode, commit gating, and explicit user-authorized per-site auto grants.",
+      "additionalProperties": false,
+      "properties": {
+        "defaultMode": {
+          "type": "string",
+          "title": "Default Execution Mode",
+          "enum": ["read_only", "scoped_auto", "auto"],
+          "default": "read_only"
+        },
+        "defaultCommitGate": {
+          "type": "string",
+          "title": "Default Commit Gate",
+          "enum": ["ask", "auto"],
+          "default": "ask"
+        },
+        "autoGrants": {
+          "type": "array",
+          "title": "Per-Site Auto Grants",
+          "description": "Explicit owner-configured HTTPS origins allowed to commit automatically (never bypasses destructive floor or untrusted triggers).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["domain"],
+            "properties": {
+              "domain": {
+                "type": "string",
+                "title": "HTTPS Origin or Domain"
+              },
+              "allowCommit": {
+                "type": "boolean",
+                "title": "Allow Commits",
+                "default": false
+              },
+              "expiresAt": {
+                "type": "string",
+                "title": "Expiry (RFC 3339, optional)"
+              },
+              "allowActions": {
+                "type": "array",
+                "title": "Allowed Action Scopes",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "title": "Authentication Ladder",
+      "description": "Controls Tier 2 1Password blind-fill vault scope and optional Tier 3 email OTP pickup.",
+      "additionalProperties": false,
+      "properties": {
+        "opVault": {
+          "type": "string",
+          "title": "1Password Vault Name",
+          "default": "FleetDesktop"
+        },
+        "allowEmailOTPPickup": {
+          "type": "boolean",
+          "title": "Allow Opt-In Email OTP Pickup",
+          "default": false
+        },
+        "emailOTPSenderAllowlist": {
+          "type": "array",
+          "title": "Email OTP Sender Allowlist",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "brain": {
+      "type": "object",
+      "title": "Staged Brain",
+      "description": "Controls short-circuit threshold, loop bounds, and model slots for Branch A/C planning.",
+      "additionalProperties": false,
+      "properties": {
+        "shortCircuitMaxElements": {
+          "type": "integer",
+          "title": "Short-Circuit Max Elements",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 30
+        },
+        "maxTurns": {
+          "type": "integer",
+          "title": "Max Turns Per Task",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        },
+        "maxSeconds": {
+          "type": "integer",
+          "title": "Max Seconds Per Task",
+          "minimum": 10,
+          "maximum": 1800,
+          "default": 180
+        },
+        "plannerModel": {
+          "type": "string",
+          "title": "Branch C Planner Model"
+        },
+        "visionModel": {
+          "type": "string",
+          "title": "Branch A Vision Model"
+        },
+        "decisionModel": {
+          "type": "string",
+          "title": "Jev Decision Model"
+        }
+      }
+    }
+  }
+}

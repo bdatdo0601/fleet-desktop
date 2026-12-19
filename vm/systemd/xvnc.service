@@ -1,0 +1,15 @@
+[Unit]
+Description=TigerVNC headless X11 display (:1) for fleet-desktop
+After=network.target
+
+[Service]
+Type=simple
+User=fleetdesktop
+Group=fleetdesktop
+Environment=HOME=/home/fleetdesktop
+ExecStart=/usr/bin/Xvnc :1 -geometry 1280x800 -depth 24 -localhost yes -rfbport 5901 -SecurityTypes None
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
