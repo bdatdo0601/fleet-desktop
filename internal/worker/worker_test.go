@@ -21,6 +21,8 @@ import (
 type mockOS struct {
 	mu           sync.Mutex
 	toolbarURL   string
+	activeApp    string
+	elements     []protocol.Element
 	execCount    int
 	lastSecret   string
 	shiftURLAt   int
@@ -34,16 +36,24 @@ func (m *mockOS) Capture(_ context.Context, _ protocol.CaptureRequest) ([]byte, 
 func (m *mockOS) CompileMap(_ context.Context, frameSeq uint32, frameHash string, _ protocol.CompileMapRequest) (protocol.HomerowMap, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	app := m.activeApp
+	if app == "" {
+		app = "chromium"
+	}
+	els := m.elements
+	if els == nil {
+		els = []protocol.Element{
+			{Tag: "E1", Role: "password", Name: "", BBox: [4]int{100, 100, 200, 36}, Center: [2]int{200, 118}},
+			{Tag: "B1", Role: "button", Name: "Submit", BBox: [4]int{100, 160, 100, 36}, Center: [2]int{150, 178}},
+		}
+	}
 	return protocol.HomerowMap{
 		FrameSeq:   frameSeq,
 		FrameHash:  frameHash,
 		Viewport:   [2]int{1280, 800},
-		ActiveApp:  "chromium",
+		ActiveApp:  app,
 		ToolbarURL: m.toolbarURL,
-		Elements: []protocol.Element{
-			{Tag: "E1", Role: "password", Name: "", BBox: [4]int{100, 100, 200, 36}, Center: [2]int{200, 118}},
-			{Tag: "B1", Role: "button", Name: "Submit", BBox: [4]int{100, 160, 100, 36}, Center: [2]int{150, 178}},
-		},
+		Elements:   els,
 	}, nil
 }
 
@@ -280,5 +290,103 @@ func TestChromiumArgsKeepAccessibilityAndHideCrashBubble(t *testing.T) {
 	}
 	if args[len(args)-1] != "https://resy.com" {
 		t.Fatalf("URL must be the last argument, got %q", args)
+	}
+}
+
+func TestWorkerPreflightChecksStepZeroFocusGeometryOcclusionAndTypeSecret(t *testing.T) {
+	t.Parallel()
+	cfgMgr, err := config.NewManager("")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	leaseMgr := lease.New(nil)
+	h := hub.New(hub.Options{WorkerToken: "tok-preflight", Config: cfgMgr, Lease: leaseMgr})
+	srv := httptest.NewServer(http.HandlerFunc(h.ServeWorkerWS))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	osMock := &mockOS{toolbarURL: "https://resy.com/login", activeApp: "chromium"}
+	go func() {
+		_ = Run(ctx, Config{
+			WorkerID:    "pf-vm",
+			Token:       "tok-preflight",
+			PluginWSURL: "ws" + strings.TrimPrefix(srv.URL, "http"),
+			OSBackend:   osMock,
+			BackoffMin:  20 * time.Millisecond,
+			BackoffMax:  100 * time.Millisecond,
+		})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !h.Connected() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !h.Connected() {
+		t.Fatal("worker did not connect")
+	}
+
+	var hmap protocol.HomerowMap
+	if err := h.Call(ctx, "pf-vm", protocol.MsgScreenCompileMap, protocol.CompileMapRequest{}, &hmap); err != nil {
+		t.Fatalf("compile_map: %v", err)
+	}
+	agentLease, err := leaseMgr.AcquireAgent("r-pf", "preflight")
+	if err != nil {
+		t.Fatalf("AcquireAgent: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. Focus switched to another app before step 0 -> focus_changed.
+	osMock.mu.Lock()
+	osMock.activeApp = "xterm"
+	osMock.mu.Unlock()
+	var execResp protocol.ExecSequenceResponse
+	if err := h.Call(ctx, "pf-vm", protocol.MsgExecSequence, protocol.ExecSequenceRequest{
+		FrameSeq: hmap.FrameSeq, LeaseEpoch: agentLease.Epoch,
+		Steps: []protocol.ExecStep{{Op: "click", Tag: "B1"}},
+	}, &execResp); err != nil || execResp.StoppedReason != "focus_changed" || execResp.Executed != 0 {
+		t.Fatalf("expected focus_changed at step 0, got resp=%+v err=%v", execResp, err)
+	}
+
+	// 2. Geometry shifted (>16px) before step 0 -> geometry_changed.
+	osMock.mu.Lock()
+	osMock.activeApp = "chromium"
+	osMock.elements = []protocol.Element{
+		{Tag: "E1", Role: "password", Name: "", BBox: [4]int{100, 100, 200, 36}, Center: [2]int{200, 118}},
+		{Tag: "B1", Role: "button", Name: "Submit", BBox: [4]int{100, 260, 100, 36}, Center: [2]int{150, 278}},
+	}
+	osMock.mu.Unlock()
+	if err := h.Call(ctx, "pf-vm", protocol.MsgExecSequence, protocol.ExecSequenceRequest{
+		FrameSeq: hmap.FrameSeq, LeaseEpoch: agentLease.Epoch,
+		Steps: []protocol.ExecStep{{Op: "click", Tag: "B1"}},
+	}, &execResp); err != nil || execResp.StoppedReason != "geometry_changed" || execResp.Executed != 0 {
+		t.Fatalf("expected geometry_changed at step 0, got resp=%+v err=%v", execResp, err)
+	}
+
+	// 3. Target disappeared (occluded by modal) before step 0 -> node_mismatch.
+	osMock.mu.Lock()
+	osMock.elements = []protocol.Element{
+		{Tag: "E1", Role: "password", Name: "", BBox: [4]int{100, 100, 200, 36}, Center: [2]int{200, 118}},
+	}
+	osMock.mu.Unlock()
+	if err := h.Call(ctx, "pf-vm", protocol.MsgExecSequence, protocol.ExecSequenceRequest{
+		FrameSeq: hmap.FrameSeq, LeaseEpoch: agentLease.Epoch,
+		Steps: []protocol.ExecStep{{Op: "click", Tag: "B1"}},
+	}, &execResp); err != nil || execResp.StoppedReason != "node_mismatch" || execResp.Executed != 0 {
+		t.Fatalf("expected node_mismatch at step 0, got resp=%+v err=%v", execResp, err)
+	}
+
+	// 4. TypeSecret live origin shift fails closed.
+	osMock.mu.Lock()
+	osMock.elements = nil
+	osMock.toolbarURL = "https://phish.example.com/login"
+	osMock.mu.Unlock()
+	var secResp protocol.TypeSecretResponse
+	if err := h.Call(ctx, "pf-vm", protocol.MsgTypeSecret, protocol.TypeSecretRequest{
+		FrameSeq: hmap.FrameSeq, LeaseEpoch: agentLease.Epoch,
+		Tag: "E1", ExpectedRole: "password", ExpectedOrigin: "https://resy.com", Value: "secret",
+	}, &secResp); err != nil || secResp.OK || secResp.Error != "screen_changed" {
+		t.Fatalf("expected TypeSecret screen_changed on live URL shift, got resp=%+v err=%v", secResp, err)
 	}
 }

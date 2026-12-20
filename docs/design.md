@@ -227,7 +227,7 @@ Screen State ───────────┤  (parallel)
 - Element actions: `click <TAG>`, `fill <E#> "text"`, `toggle <C#> on|off`, `select <E#> "option"`
 - Navigation & read: `find "query"`, `scroll [S#] up|down|top|bottom [N%]`, `open "url"`, `key <combo>`, `read [S#|page]`, `wait settle|MS`
 - Visual escape hatch: `locate_visual "description"` (draws Homerow pills only on an in-memory cropped JPEG copy)
-- Auth & HITL verbs: `fill_secret <E#> op_item="<title>" field="<username|password|otp>"`, `need_otp "prompt" [target=<E#>]`, `need_human "reason"`, `confirm_commit "summary"`, `done "result"`
+- Auth & HITL verbs: `fill_secret <E#> op_item="<title>" field="<username|password|otp>"`, `need_otp "prompt" [target=<E#>]`, `need_human "reason"`, `confirm_commit "summary"`, `done "result" cite=<frame_seq>`
 
 ---
 
@@ -288,6 +288,10 @@ Screen State ───────────┤  (parallel)
 | **Compromised browser or VM** | `mounts: []` in Lima YAML; no vault, `assistant.db`, `OP_DESKTOP_SERVICE_ACCOUNT_TOKEN`, or `op` CLI inside VM; egress blocked from LAN/host services |
 | **Secret leakage** | Ephemeral `input.type_secret` skips LLM context, clipboard, screenshots, and SQLite; OTP codes redacted |
 | **Unintended auto-commit** | Default `commit_gate: ask`; `auto` grants require explicit user trigger, HTTPS origin match, optional TTL expiry, and action filter |
+| **TOCTOU / stale UI target** | Worker runs live AT-SPI2 preflight (URL, `ActiveApp` focus, element identity, occlusion, and `<= 16px` geometry drift) before step 0 of `input.exec_sequence` and `input.type_secret` |
+| **Stale or replayed approval** | `paused_commit` binds a single-use `PendingApproval` (`approval_id`, `frame_seq`, `toolbar_url`, target role/name/bbox); `ResumeTask` re-verifies the live screen and invalidates on drift |
+| **Interrupted step replay** | `InFlightStep` persists before `input.exec_sequence`; disconnects or restarts pause as `paused_uncertain` and reconcile from a fresh `CompileMap` instead of replaying blindly |
+| **Unverified completion** | `done "summary" cite=<frame_seq>` requires a recorded post-action `ObservationRecord` and zero unresolved `InFlightStep`s before populating `RunRecord.Evidence` |
 
 ### Audit Trail (Plugin SQLite, Phase 3)
 Record per-run (`desktop_runs`) and per-step (`desktop_steps`) rows with redacted summaries (`fill_secret <tag> op_item=...`, `need_otp [redacted]`), `lease_epoch`, `frame_seq`, `toolbar_origin`, `branch_path`, `verdict`, and `elapsed_ms`. Expire screenshots automatically (default 24 hours).

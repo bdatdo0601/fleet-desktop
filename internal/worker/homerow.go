@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -130,17 +132,36 @@ func CompileHomerowMap(dump RawDump, frameSeq uint32, frameHash string, maxEleme
 		})
 	}
 
+	activeApp := strings.TrimSpace(dump.ActiveApp)
+	toolbarURL := strings.TrimSpace(dump.ToolbarURL)
+	if strings.TrimSpace(frameHash) == "" {
+		frameHash = computeHomerowHash(activeApp, toolbarURL, elements)
+	}
+
 	return protocol.HomerowMap{
 		FrameSeq:       frameSeq,
 		FrameHash:      frameHash,
 		Viewport:       vp,
-		ActiveApp:      strings.TrimSpace(dump.ActiveApp),
-		ToolbarURL:     strings.TrimSpace(dump.ToolbarURL),
+		ActiveApp:      activeApp,
+		ToolbarURL:     toolbarURL,
 		Containers:     dump.Containers,
 		Elements:       elements,
 		UnlabeledCount: unlabeled,
 		Truncated:      truncated,
 	}
+}
+
+func computeHomerowHash(activeApp, toolbarURL string, elements []protocol.Element) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s|%s\n", activeApp, toolbarURL)
+	for _, el := range elements {
+		_, _ = fmt.Fprintf(h, "%s|%s|%s|%d,%d,%d,%d|%s\n",
+			el.Tag, el.Role, el.Name,
+			el.BBox[0], el.BBox[1], el.BBox[2], el.BBox[3],
+			strings.Join(el.States, ","),
+		)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func classifyATSPIRole(n RawNode) (prefix, role string) {

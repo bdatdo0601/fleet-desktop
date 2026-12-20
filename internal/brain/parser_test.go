@@ -76,7 +76,22 @@ func TestParseActionsRejectsPlaceholdersAndProseOnly(t *testing.T) {
 func TestParseActionsAcceptsBareDone(t *testing.T) {
 	t.Parallel()
 	actions, err := ParseActions("done")
-	if err != nil || len(actions) != 1 || actions[0].Verb != "done" || actions[0].Text != "" {
+	if err != nil || len(actions) != 1 || actions[0].Verb != "done" || actions[0].Text != "" || actions[0].CiteFrame != 0 {
 		t.Fatalf("ParseActions(done) = (%+v, %v), want one done with empty summary", actions, err)
+	}
+}
+
+func TestParseActionsDoneCitation(t *testing.T) {
+	t.Parallel()
+	actions, err := ParseActions(`done "Booked Carbone" cite=F12`)
+	if err != nil || len(actions) != 1 || actions[0].Text != "Booked Carbone" || actions[0].CiteFrame != 12 {
+		t.Fatalf("ParseActions(done cite=F12) = (%+v, %v)", actions, err)
+	}
+	actions2, err := ParseActions(`done "Read $50 fee" frame=7`)
+	if err != nil || len(actions2) != 1 || actions2[0].CiteFrame != 7 {
+		t.Fatalf("ParseActions(done frame=7) = (%+v, %v)", actions2, err)
+	}
+	if _, err := ParseActions(`done "Bad cite" cite=abc`); err == nil {
+		t.Fatal("expected error for non-numeric cite")
 	}
 }
