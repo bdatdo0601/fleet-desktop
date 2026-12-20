@@ -53,7 +53,7 @@ func TestLoopDefersDoneUntilClickIsObserved(t *testing.T) {
 	w := &fakeWorker{maps: loginMaps()}
 	m := &fakeLLM{textReplies: []string{
 		"I can see the homepage. I need to click the \"Log in\" button (B22).\n\nclick B22\nwait settle\ndone \"Sign-in dialog is now visible\"",
-		`done "Sign-in dialog visible"`,
+		`done "Sign-in dialog visible" cite=2`,
 	}}
 	sleeps := 0
 	rec, err := newLoopEngine(t, w, m, &sleeps).StartTask(context.Background(), TaskRequest{Goal: "Open sign in", TriggerSource: "direct_chat"})
@@ -86,14 +86,14 @@ func TestLoopFeedsReadTextBeforeDone(t *testing.T) {
 	w := &fakeWorker{maps: loginMaps()[:1]}
 	m := &fakeLLM{textReplies: []string{
 		"read page\ndone \"Main heading text read from page\"",
-		`done "$50 cancellation fee"`,
+		`done "$50 cancellation fee" cite=1`,
 	}}
 	sleeps := 0
 	rec, err := newLoopEngine(t, w, m, &sleeps).StartTask(context.Background(), TaskRequest{Goal: "Read fee", TriggerSource: "direct_chat"})
 	if err != nil || rec.Status != "done" || rec.Summary != "$50 cancellation fee" {
 		t.Fatalf("run = (%+v, %v), want done with read text", rec, err)
 	}
-	if len(m.prompts) != 2 || !strings.Contains(m.prompts[1], "ReadText:\n$50 cancellation fee") {
+	if len(m.prompts) != 2 || !strings.Contains(m.prompts[1], "ReadText (frame=1):\n$50 cancellation fee") {
 		t.Fatalf("turn 2 prompt must include ReadText, got %q", m.prompts)
 	}
 }
@@ -103,7 +103,7 @@ func TestLoopOpenEndsTurnBeforeStaleTags(t *testing.T) {
 	w := &fakeWorker{maps: loginMaps()}
 	m := &fakeLLM{textReplies: []string{
 		"open \"https://resy.com\"\nwait settle\nclick B22",
-		`done "opened"`,
+		`done "opened" cite=2`,
 	}}
 	sleeps := 0
 	rec, err := newLoopEngine(t, w, m, &sleeps).StartTask(context.Background(), TaskRequest{Goal: "Open Resy", TriggerSource: "direct_chat"})
@@ -119,7 +119,7 @@ func TestLoopWaitsForBrowserInTreeAfterStartURL(t *testing.T) {
 	t.Parallel()
 	empty := protocol.HomerowMap{FrameSeq: 1, FrameHash: "e"}
 	w := &fakeWorker{maps: append([]protocol.HomerowMap{empty, empty}, loginMaps()...)}
-	m := &fakeLLM{textReplies: []string{`done "Log in visible"`}}
+	m := &fakeLLM{textReplies: []string{`done "Log in visible" cite=1`}}
 	sleeps := 0
 	rec, err := newLoopEngine(t, w, m, &sleeps).StartTask(context.Background(), TaskRequest{
 		Goal: "Open Resy", StartURL: "https://resy.com", TriggerSource: "direct_chat",
@@ -178,7 +178,7 @@ func TestLoopRecordsParseErrorForInvalidPlan(t *testing.T) {
 func TestLoopReportsWorkerExecStopToPlanner(t *testing.T) {
 	t.Parallel()
 	w := &fakeWorker{maps: loginMaps(), stopReason: "node_mismatch"}
-	m := &fakeLLM{textReplies: []string{"click B22\nwait settle", `done "gave up"`}}
+	m := &fakeLLM{textReplies: []string{"click B22\nwait settle", `done "gave up" cite=2`}}
 	sleeps := 0
 	rec, err := newLoopEngine(t, w, m, &sleeps).StartTask(context.Background(), TaskRequest{Goal: "Open sign in", TriggerSource: "direct_chat"})
 	if err != nil || rec.Status != "done" {

@@ -13,16 +13,17 @@ import (
 
 // Action represents one parsed line from the Branch C planner output.
 type Action struct {
-	Verb     string
-	Tag      string
-	Text     string
-	Key      string
-	Dir      string
-	Pct      int
-	SettleMS int
-	OPItem   string
-	OPField  string
-	Raw      string
+	Verb      string
+	Tag       string
+	Text      string
+	Key       string
+	Dir       string
+	Pct       int
+	SettleMS  int
+	CiteFrame uint32
+	OPItem    string
+	OPField   string
+	Raw       string
 }
 
 var (
@@ -140,8 +141,21 @@ func parseOneLine(line string) (Action, error) {
 			}
 		}
 	case "done":
-		if len(tokens) >= 2 {
-			a.Text = tokens[1]
+		for _, tok := range tokens[1:] {
+			low := strings.ToLower(tok)
+			if strings.HasPrefix(low, "cite=") || strings.HasPrefix(low, "frame=") {
+				rawVal := tok[strings.IndexByte(tok, '=')+1:]
+				rawVal = strings.TrimPrefix(strings.TrimPrefix(rawVal, "F"), "f")
+				n, err := strconv.ParseUint(rawVal, 10, 32)
+				if err != nil || n == 0 {
+					return Action{}, fmt.Errorf("done cite requires positive numeric frame_seq")
+				}
+				a.CiteFrame = uint32(n)
+				continue
+			}
+			if a.Text == "" {
+				a.Text = tok
+			}
 		}
 	case "open", "locate_visual", "need_human", "confirm_commit":
 		if len(tokens) < 2 {

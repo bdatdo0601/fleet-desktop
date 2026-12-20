@@ -43,4 +43,29 @@ func TestStorePersistReloadAndAppend(t *testing.T) {
 	if len(reloaded.ListRuns(10)) != 1 {
 		t.Fatalf("expected 1 run in ListRuns")
 	}
+
+	// An interrupted in-flight run reloads as paused_uncertain for reconciliation.
+	reloaded.SaveRun(RunRecord{
+		RunID:     "run_inflight",
+		Goal:      "Book table",
+		Status:    "running",
+		CreatedAt: now,
+		UpdatedAt: now,
+		InFlightStep: &InFlightStep{
+			Turn:       2,
+			FrameSeq:   4,
+			ToolbarURL: "https://resy.com/book",
+			Summary:    "click B1",
+			StartedAt:  now,
+			IsCommit:   true,
+		},
+	})
+	afterRestart, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("reload after crash: %v", err)
+	}
+	unc, ok := afterRestart.GetRun("run_inflight")
+	if !ok || unc.Status != "paused_uncertain" || unc.InFlightStep == nil {
+		t.Fatalf("expected paused_uncertain with InFlightStep preserved, got ok=%v run=%+v", ok, unc)
+	}
 }

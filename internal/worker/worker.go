@@ -372,13 +372,56 @@ func (s *session) checkAgentLease(epoch uint64) string {
 	return ""
 }
 
-func (s *session) findElementLocked(tag string) (protocol.Element, bool) {
-	for _, el := range s.lastMap.Elements {
+func findElementInSlice(elements []protocol.Element, tag string) (protocol.Element, bool) {
+	for _, el := range elements {
 		if strings.EqualFold(el.Tag, tag) {
 			return el, true
 		}
 	}
 	return protocol.Element{}, false
+}
+
+func (s *session) findElementLocked(tag string) (protocol.Element, bool) {
+	return findElementInSlice(s.lastMap.Elements, tag)
+}
+
+func (s *session) preflightLiveScreen(ctx context.Context, curMap protocol.HomerowMap, target *protocol.Element, expectedRole, expectedOrigin string) string {
+	if curMap.FrameSeq == 0 && len(curMap.Elements) == 0 && curMap.ToolbarURL == "" && expectedOrigin == "" {
+		return ""
+	}
+	fresh, err := s.cfg.OSBackend.CompileMap(ctx, curMap.FrameSeq, curMap.FrameHash, protocol.CompileMapRequest{})
+	if err != nil {
+		return "screen_changed"
+	}
+	if curMap.ToolbarURL != "" && fresh.ToolbarURL != curMap.ToolbarURL {
+		return "screen_changed"
+	}
+	if expectedOrigin != "" && !protocol.MatchHTTPSOrigin(fresh.ToolbarURL, []string{expectedOrigin}) {
+		return "origin_mismatch"
+	}
+	if curMap.ActiveApp != "" && fresh.ActiveApp != "" && !strings.EqualFold(fresh.ActiveApp, curMap.ActiveApp) {
+		return "focus_changed"
+	}
+	if target != nil {
+		freshEl, ok := findElementInSlice(fresh.Elements, target.Tag)
+		if !ok {
+			return "node_mismatch"
+		}
+		if freshEl.Role != target.Role || freshEl.Name != target.Name {
+			return "screen_changed"
+		}
+		if expectedRole == "password" && freshEl.Role != "password" {
+			return "target element is not a password field"
+		}
+		if absInt(freshEl.Center[0]-target.Center[0]) > 16 || absInt(freshEl.Center[1]-target.Center[1]) > 16 ||
+			absInt(freshEl.BBox[2]-target.BBox[2]) > 24 || absInt(freshEl.BBox[3]-target.BBox[3]) > 24 {
+			return "geometry_changed"
+		}
+		if containsState(freshEl.States, "disabled") {
+			return "element_disabled"
+		}
+	}
+	return ""
 }
 
 func (s *session) handleExecSequence(ctx context.Context, reqID string, req protocol.ExecSequenceRequest) {
@@ -405,7 +448,7 @@ func (s *session) handleExecSequence(ctx context.Context, reqID string, req prot
 	}
 
 	executed := 0
-	for i, step := range req.Steps {
+	for _, step := range req.Steps {
 		if reason := s.checkAgentLease(req.LeaseEpoch); reason != "" {
 			s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
 				OK:            false,
@@ -432,18 +475,17 @@ func (s *session) handleExecSequence(ctx context.Context, reqID string, req prot
 			target = &el
 		}
 
-		// Pre-step liveness check after step 0: abort remaining steps if URL shifted.
-		if i > 0 && curMap.ToolbarURL != "" {
-			if fresh, err := s.cfg.OSBackend.CompileMap(ctx, s.frameSeq.Load(), "", protocol.CompileMapRequest{}); err == nil {
-				if fresh.ToolbarURL != "" && fresh.ToolbarURL != curMap.ToolbarURL {
-					s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
-						OK:            false,
-						Executed:      executed,
-						StoppedReason: "screen_changed",
-						NewFrameSeq:   s.frameSeq.Add(1),
-					})
-					return
-				}
+		// Observation-bound preflight before every interactive step (including step 0):
+		// verify live URL, window focus, element identity, occlusion, and geometry.
+		if !strings.EqualFold(strings.TrimSpace(step.Op), "wait") {
+			if reason := s.preflightLiveScreen(ctx, curMap, target, "", ""); reason != "" {
+				s.replyRPC(reqID, true, "", protocol.ExecSequenceResponse{
+					OK:            false,
+					Executed:      executed,
+					StoppedReason: reason,
+					NewFrameSeq:   s.frameSeq.Add(1),
+				})
+				return
 			}
 		}
 
@@ -494,6 +536,10 @@ func (s *session) handleTypeSecret(ctx context.Context, reqID string, req protoc
 	}
 	if !protocol.MatchHTTPSOrigin(curMap.ToolbarURL, []string{req.ExpectedOrigin}) {
 		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: "origin_mismatch"})
+		return
+	}
+	if reason := s.preflightLiveScreen(ctx, curMap, &el, req.ExpectedRole, req.ExpectedOrigin); reason != "" {
+		s.replyRPC(reqID, true, "", protocol.TypeSecretResponse{OK: false, Error: reason})
 		return
 	}
 	if err := s.cfg.OSBackend.TypeSecret(ctx, el, val); err != nil {

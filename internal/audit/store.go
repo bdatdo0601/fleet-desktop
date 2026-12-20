@@ -25,21 +25,75 @@ type StepRecord struct {
 	ElapsedMS     int64     `json:"elapsed_ms"`
 }
 
+// PendingApproval binds a paused human approval to the exact action, target, and observation.
+type PendingApproval struct {
+	ApprovalID string    `json:"approval_id"`
+	FrameSeq   uint32    `json:"frame_seq"`
+	FrameHash  string    `json:"frame_hash,omitempty"`
+	ToolbarURL string    `json:"toolbar_url"`
+	ActiveApp  string    `json:"active_app,omitempty"`
+	Verb       string    `json:"verb"`
+	Tag        string    `json:"tag,omitempty"`
+	Text       string    `json:"text,omitempty"`
+	Dir        string    `json:"dir,omitempty"`
+	TargetRole string    `json:"target_role,omitempty"`
+	TargetName string    `json:"target_name,omitempty"`
+	TargetBBox [4]int    `json:"target_bbox,omitempty"`
+	Summary    string    `json:"summary"`
+	CreatedAt  time.Time `json:"created_at"`
+	Used       bool      `json:"used,omitempty"`
+}
+
+// InFlightStep records a dispatched batch or commit before RPC execution so
+// interruptions reconcile from fresh observations rather than blind replay.
+type InFlightStep struct {
+	Turn       int       `json:"turn"`
+	FrameSeq   uint32    `json:"frame_seq"`
+	FrameHash  string    `json:"frame_hash,omitempty"`
+	ToolbarURL string    `json:"toolbar_url"`
+	Summary    string    `json:"summary"`
+	StartedAt  time.Time `json:"started_at"`
+	IsCommit   bool      `json:"is_commit,omitempty"`
+}
+
+// ObservationRecord stores one eligible screen or text observation recorded during a run.
+type ObservationRecord struct {
+	FrameSeq   uint32    `json:"frame_seq"`
+	FrameHash  string    `json:"frame_hash,omitempty"`
+	ToolbarURL string    `json:"toolbar_url,omitempty"`
+	Kind       string    `json:"kind"` // "map" | "read"
+	Snippet    string    `json:"snippet,omitempty"`
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
+// EvidenceCitation ties a completed run claim to a verified observation recorded during the run.
+type EvidenceCitation struct {
+	Summary    string    `json:"summary"`
+	FrameSeq   uint32    `json:"frame_seq"`
+	FrameHash  string    `json:"frame_hash,omitempty"`
+	ToolbarURL string    `json:"toolbar_url,omitempty"`
+	VerifiedAt time.Time `json:"verified_at"`
+}
+
 // RunRecord tracks one desktop_run_task lifecycle and its redacted steps.
 type RunRecord struct {
-	RunID         string       `json:"run_id"`
-	WorkerID      string       `json:"worker_id,omitempty"`
-	Goal          string       `json:"goal"`
-	Mode          string       `json:"mode"`
-	CommitGate    string       `json:"commit_gate"`
-	Status        string       `json:"status"` // "running" | "paused_human" | "paused_otp" | "paused_commit" | "done" | "stopped" | "failed"
-	Summary       string       `json:"summary,omitempty"`
-	PausePrompt   string       `json:"pause_prompt,omitempty"`
-	TriggerSource string       `json:"trigger_source,omitempty"`
-	LeaseEpoch    uint64       `json:"lease_epoch"`
-	CreatedAt     time.Time    `json:"created_at"`
-	UpdatedAt     time.Time    `json:"updated_at"`
-	Steps         []StepRecord `json:"steps,omitempty"`
+	RunID           string              `json:"run_id"`
+	WorkerID        string              `json:"worker_id,omitempty"`
+	Goal            string              `json:"goal"`
+	Mode            string              `json:"mode"`
+	CommitGate      string              `json:"commit_gate"`
+	Status          string              `json:"status"` // "running" | "paused_human" | "paused_otp" | "paused_commit" | "paused_uncertain" | "done" | "stopped" | "failed"
+	Summary         string              `json:"summary,omitempty"`
+	PausePrompt     string              `json:"pause_prompt,omitempty"`
+	TriggerSource   string              `json:"trigger_source,omitempty"`
+	LeaseEpoch      uint64              `json:"lease_epoch"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+	PendingApproval *PendingApproval    `json:"pending_approval,omitempty"`
+	InFlightStep    *InFlightStep       `json:"in_flight_step,omitempty"`
+	Observations    []ObservationRecord `json:"observations,omitempty"`
+	Evidence        []EvidenceCitation  `json:"evidence,omitempty"`
+	Steps           []StepRecord        `json:"steps,omitempty"`
 }
 
 // Store persists RunRecords safely across goroutines (and optionally to ${dir}/runs.json).
@@ -83,6 +137,10 @@ func (s *Store) loadLocked() error {
 		return err
 	}
 	for _, r := range list {
+		if r.Status == "running" && r.InFlightStep != nil {
+			r.Status = "paused_uncertain"
+			r.PausePrompt = "plugin restarted while action was in flight; resume to reconcile from live screen"
+		}
 		s.runs[r.RunID] = r
 	}
 	return nil
@@ -112,6 +170,16 @@ func (s *Store) persistLocked() {
 
 func cloneRun(r *RunRecord) RunRecord {
 	cp := *r
+	if r.PendingApproval != nil {
+		pa := *r.PendingApproval
+		cp.PendingApproval = &pa
+	}
+	if r.InFlightStep != nil {
+		ifs := *r.InFlightStep
+		cp.InFlightStep = &ifs
+	}
+	cp.Observations = slices.Clone(r.Observations)
+	cp.Evidence = slices.Clone(r.Evidence)
 	cp.Steps = slices.Clone(r.Steps)
 	return cp
 }

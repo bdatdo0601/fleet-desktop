@@ -457,13 +457,14 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "desktop_resume",
-			"description": "Resume a run paused for need_human, need_otp, or confirm_commit.",
+			"description": "Resume a run paused for need_human, need_otp, confirm_commit (requires approval_id), or paused_uncertain.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"run_id"},
 				"properties": map[string]any{
 					"run_id":      map[string]any{"type": "string"},
 					"approval_id": map[string]any{"type": "string"},
+					"approved":    map[string]any{"type": "boolean"},
 					"otp_code":    map[string]any{"type": "string"},
 					"note":        map[string]any{"type": "string"},
 				},

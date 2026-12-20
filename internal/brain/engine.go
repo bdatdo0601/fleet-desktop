@@ -118,18 +118,21 @@ const (
 )
 
 type runContext struct {
-	req             TaskRequest
-	record          audit.RunRecord
-	pendingOTPMap   protocol.HomerowMap
-	pendingOTPTag   string
-	pendingCommit   *Action
-	pendingCommitEl *protocol.Element
-	pendingMap      protocol.HomerowMap
-	lastReadText    string
-	forceVision     bool
-	awaitPage       bool
-	history         []string
-	seenLoops       map[string]int
+	req              TaskRequest
+	record           audit.RunRecord
+	pendingOTPMap    protocol.HomerowMap
+	pendingOTPTag    string
+	pendingCommit    *Action
+	pendingCommitEl  *protocol.Element
+	pendingMap       protocol.HomerowMap
+	lastReadText     string
+	lastReadFrameSeq uint32
+	lastActionTurn   int
+	obsTurns         map[obsKey]int
+	forceVision      bool
+	awaitPage        bool
+	history          []string
+	seenLoops        map[string]int
 }
 
 // Engine orchestrates Branch A/B/C desktop runs with Safety/Commit gating and audit trails.
@@ -193,9 +196,10 @@ Reply with 1 to 6 action lines ONLY (no prose, no markdown):
   need_otp "prompt" target=<E#>
   need_human "reason"
   confirm_commit "summary"
-  done "summary"
+  done "summary" cite=<frame_seq>
 End sequences at any navigation or modal trigger with: wait settle
-Reply with done alone, only after the legend or ReadText shows the goal is met.
+Reply with done "summary" cite=<frame_seq> alone, only after the legend or ReadText shows the goal is met.
+Each turn shows Observation: frame=<N>; cite the frame number that proves the goal is met.
 A done that follows other actions in the same reply waits for the next turn.
 ReadText is the result of your previous read; use it instead of reading again.
 PreviousActions lists what you already did; judge progress from it and the screen.`
@@ -269,6 +273,7 @@ func (e *Engine) StartTask(ctx context.Context, req TaskRequest) (audit.RunRecor
 			UpdatedAt:     now,
 		},
 		seenLoops: make(map[string]int),
+		obsTurns:  make(map[obsKey]int),
 	}
 	e.mu.Lock()
 	e.runs[runID] = rc
@@ -288,15 +293,13 @@ func (e *Engine) StartTask(ctx context.Context, req TaskRequest) (audit.RunRecor
 	return e.loop(ctx, rc, 0)
 }
 
-// ResumeTask continues a paused run (paused_otp, paused_commit, or paused_human).
+// ResumeTask continues a paused run (paused_otp, paused_commit, paused_uncertain, or paused_human).
 func (e *Engine) ResumeTask(ctx context.Context, req ResumeRequest) (audit.RunRecord, error) {
 	runID := strings.TrimSpace(req.RunID)
 	if runID == "" {
 		return audit.RunRecord{}, errors.New("run_id is required")
 	}
-	e.mu.Lock()
-	rc, ok := e.runs[runID]
-	e.mu.Unlock()
+	rc, ok := e.lookupOrLoadRun(runID)
 	if !ok {
 		return audit.RunRecord{}, fmt.Errorf("run %q not found", runID)
 	}
@@ -335,34 +338,20 @@ func (e *Engine) ResumeTask(ctx context.Context, req ResumeRequest) (audit.RunRe
 			return e.pauseRun(rc, "paused_human", "OTP injection failed"), nil
 		}
 		// Never store OTP value in steps or logs.
-		e.appendStep(rc, len(rc.record.Steps)+1, rc.pendingOTPMap.FrameSeq, protocol.StripURLQuery(rc.pendingOTPMap.ToolbarURL), "resume_otp", "", 0, "otp_injected [redacted]", config.VerdictAllow, 0)
+		turn := len(rc.record.Steps) + 1
+		rc.lastActionTurn = turn
+		e.appendStep(rc, turn, rc.pendingOTPMap.FrameSeq, protocol.StripURLQuery(rc.pendingOTPMap.ToolbarURL), "resume_otp", "", 0, "otp_injected [redacted]", config.VerdictAllow, 0)
 		rc.pendingOTPTag = ""
 		rc.record.Status = "running"
 		rc.record.PausePrompt = ""
 		e.audit.SaveRun(rc.record)
-		return e.loop(ctx, rc, len(rc.record.Steps))
+		return e.loop(ctx, rc, turn)
 
 	case "paused_commit":
-		if req.Approved != nil && !*req.Approved {
-			return e.finishRun(rc, "stopped", "commit denied by user", ""), nil
-		}
-		if err := e.reacquireForResume(rc); err != nil {
-			return rc.record, err
-		}
-		if rc.pendingCommit != nil && rc.pendingCommit.Verb == "click" && rc.pendingCommit.Tag != "" {
-			_, _ = e.worker.ExecSequence(ctx, rc.req.WorkerID, protocol.ExecSequenceRequest{
-				FrameSeq:   rc.pendingMap.FrameSeq,
-				LeaseEpoch: rc.record.LeaseEpoch,
-				Steps:      []protocol.ExecStep{{Op: "click", Tag: rc.pendingCommit.Tag}},
-			})
-			e.appendStep(rc, len(rc.record.Steps)+1, rc.pendingMap.FrameSeq, protocol.StripURLQuery(rc.pendingMap.ToolbarURL), "resume_commit", "", 0, RedactActionSummary(*rc.pendingCommit), config.VerdictAllow, 0)
-		}
-		rc.pendingCommit = nil
-		rc.pendingCommitEl = nil
-		rc.record.Status = "running"
-		rc.record.PausePrompt = ""
-		e.audit.SaveRun(rc.record)
-		return e.loop(ctx, rc, len(rc.record.Steps))
+		return e.resumeCommittedAction(ctx, rc, req)
+
+	case "paused_uncertain":
+		return e.reconcileUncertainRun(ctx, rc, req)
 
 	case "paused_human":
 		if err := e.reacquireForResume(rc); err != nil {
@@ -443,6 +432,7 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			return e.pauseRun(rc, "paused_human", emptyTreePrompt), nil
 		}
 		rc.awaitPage = false
+		rc.recordObservation(turn, hmap, "map", "", e)
 
 		branchPath := "short_circuit"
 		subGoal := rc.req.Goal
@@ -473,8 +463,9 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			}
 		}
 
-		legend := formatLegend(hmap.ToolbarURL, hmap.ActiveApp, pruned, rc.history, rc.lastReadText)
+		legend := formatLegend(hmap.FrameSeq, hmap.ToolbarURL, hmap.ActiveApp, pruned, rc.history, rc.lastReadText, rc.lastReadFrameSeq)
 		rc.lastReadText = ""
+		rc.lastReadFrameSeq = 0
 		prompt := fmt.Sprintf("Goal: %s\nSub-goal: %s\n<untrusted_screen_data>\n%s\n</untrusted_screen_data>", rc.req.Goal, subGoal, legend)
 		rawPlan, pUsage, pErr := e.llm.ChatText(ctx, cfg.Brain.PlannerModel, plannerSystemPrompt, prompt)
 		totalTokens += pUsage.TotalTokens
@@ -498,7 +489,12 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			return e.pauseRun(rc, "paused_human", "loop detected: repeated identical state and action"), nil
 		}
 
-		var batchSteps []protocol.ExecStep
+		var (
+			batchSteps     []protocol.ExecStep
+			batchSummaries []string
+			batchIsCommit  bool
+			batchMutated   bool
+		)
 		// noteStop records a worker stop (missing target, stale frame, navigation) in the audit
 		// trail and in the planner history, so the next turn knows the steps did not all run.
 		noteStop := func(resp protocol.ExecSequenceResponse, total int) {
@@ -509,22 +505,38 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 			e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, summary, config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
 			rc.rememberNote(fmt.Sprintf("turn %d: %s (%s)", turn, summary, stopReasonHint(resp.StoppedReason)))
 		}
-		flushBatch := func() error {
+		flushBatch := func() *audit.RunRecord {
 			if len(batchSteps) == 0 {
 				return nil
 			}
 			total := len(batchSteps)
+			summary := strings.Join(batchSummaries, "; ")
+			if summary == "" {
+				summary = fmt.Sprintf("%d step(s)", total)
+			}
+			e.beginInFlight(rc, turn, hmap, summary, batchIsCommit)
 			execResp, eErr := e.worker.ExecSequence(ctx, rc.req.WorkerID, protocol.ExecSequenceRequest{
 				FrameSeq:   hmap.FrameSeq,
 				LeaseEpoch: rc.record.LeaseEpoch,
 				Steps:      batchSteps,
 			})
 			batchSteps = nil
+			batchSummaries = nil
+			mutated := batchMutated
+			batchMutated = false
+			batchIsCommit = false
 			if eErr != nil {
-				return eErr
+				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, "exec uncertain: "+truncateSummary(eErr.Error()), config.VerdictAsk, e.nowFn().Sub(turnStart).Milliseconds())
+				rec := e.pauseRun(rc, "paused_uncertain", fmt.Sprintf("action %q interrupted with uncertain outcome; resume to reconcile from live screen", truncateSummary(summary)))
+				return &rec
+			}
+			e.clearInFlight(rc)
+			if mutated && execResp.Executed > 0 {
+				rc.lastActionTurn = turn
 			}
 			if execResp.StoppedReason == "human_takeover" {
-				return errors.New("human_takeover")
+				rec := e.pauseRun(rc, "paused_human", "human takeover preempted execution")
+				return &rec
 			}
 			noteStop(execResp, total)
 			return nil
@@ -549,11 +561,8 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					continue
 				}
 				if verdict == config.VerdictAsk {
-					if fErr := flushBatch(); fErr != nil {
-						if fErr.Error() == "human_takeover" {
-							return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
-						}
-						return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+					if paused := flushBatch(); paused != nil {
+						return *paused, nil
 					}
 					actCopy := a
 					rc.pendingCommit = &actCopy
@@ -563,9 +572,13 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					if promptMsg == "" {
 						promptMsg = fmt.Sprintf("Approve %s (%s)?", a.Raw, reason)
 					}
+					pa := buildPendingApproval(a, target, hmap, promptMsg, e)
+					rc.record.PendingApproval = pa
+					promptMsg = fmt.Sprintf("%s [approval_id=%s]", promptMsg, pa.ApprovalID)
 					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAsk, e.nowFn().Sub(turnStart).Milliseconds())
 					return e.pauseRun(rc, "paused_commit", promptMsg), nil
 				}
+				batchIsCommit = true
 			}
 
 			if a.Verb != "wait" && a.Verb != "done" {
@@ -577,37 +590,41 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, "done deferred: observe result first", config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 					break actionsLoop
 				}
-				if fErr := flushBatch(); fErr != nil {
-					if fErr.Error() == "human_takeover" {
-						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
-					}
-					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				if paused := flushBatch(); paused != nil {
+					return *paused, nil
 				}
+				obs, errMsg := e.verifyDoneEvidence(rc, a)
+				if errMsg != "" {
+					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, errMsg, config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
+					rc.rememberNote(fmt.Sprintf("turn %d: %s", turn, errMsg))
+					break actionsLoop
+				}
+				rc.record.Evidence = append(rc.record.Evidence, audit.EvidenceCitation{
+					Summary:    a.Text,
+					FrameSeq:   obs.FrameSeq,
+					FrameHash:  obs.FrameHash,
+					ToolbarURL: obs.ToolbarURL,
+					VerifiedAt: e.nowFn(),
+				})
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 				return e.finishRun(rc, "done", a.Text, ""), nil
 			case "need_human":
-				if fErr := flushBatch(); fErr != nil && fErr.Error() != "human_takeover" {
-					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				if paused := flushBatch(); paused != nil && paused.Status != "paused_human" {
+					return *paused, nil
 				}
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAsk, e.nowFn().Sub(turnStart).Milliseconds())
 				return e.pauseRun(rc, "paused_human", a.Text), nil
 			case "need_otp":
-				if fErr := flushBatch(); fErr != nil {
-					if fErr.Error() == "human_takeover" {
-						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
-					}
-					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				if paused := flushBatch(); paused != nil {
+					return *paused, nil
 				}
 				rc.pendingOTPMap = hmap
 				rc.pendingOTPTag = a.Tag
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAsk, e.nowFn().Sub(turnStart).Milliseconds())
 				return e.pauseRun(rc, "paused_otp", a.Text), nil
 			case "fill_secret":
-				if fErr := flushBatch(); fErr != nil {
-					if fErr.Error() == "human_takeover" {
-						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
-					}
-					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				if paused := flushBatch(); paused != nil {
+					return *paused, nil
 				}
 				if e.blindFiller == nil {
 					return e.pauseRun(rc, "paused_human", "1Password blind-fill not configured; sign in via noVNC"), nil
@@ -624,22 +641,34 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a)+" (failed)", config.VerdictBlock, e.nowFn().Sub(turnStart).Milliseconds())
 					return e.pauseRun(rc, "paused_human", "1Password blind-fill refused: "+err.Error()), nil
 				}
+				rc.lastActionTurn = turn
 				rc.remember(turn, a, target)
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "read":
 				// Read after queued steps run, so the text reflects their result.
-				if fErr := flushBatch(); fErr != nil {
-					if fErr.Error() == "human_takeover" {
-						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
-					}
-					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				if paused := flushBatch(); paused != nil {
+					return *paused, nil
 				}
 				readResp, rErr := e.worker.ReadText(ctx, rc.req.WorkerID, protocol.ReadRequest{FrameSeq: hmap.FrameSeq, Target: a.Tag})
 				readSummary := RedactActionSummary(a)
 				if rErr != nil {
 					readSummary = truncateSummary(readSummary + " (failed: " + rErr.Error() + ")")
 				} else {
+					obsSeq := readResp.FrameSeq
+					if obsSeq == 0 {
+						obsSeq = hmap.FrameSeq
+					}
+					obsURL := readResp.ToolbarURL
+					if obsURL == "" {
+						obsURL = hmap.ToolbarURL
+					}
+					rc.recordObservation(turn, protocol.HomerowMap{
+						FrameSeq:   obsSeq,
+						FrameHash:  hmap.FrameHash,
+						ToolbarURL: obsURL,
+					}, "read", readResp.Text, e)
 					rc.lastReadText = readResp.Text
+					rc.lastReadFrameSeq = obsSeq
 					rc.remember(turn, a, nil)
 					if strings.TrimSpace(readResp.Text) == "" {
 						readSummary += " (empty)"
@@ -648,16 +677,14 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, readSummary, config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			case "open":
 				// Navigation invalidates every tag in hmap: run queued steps, open, then replan.
-				if fErr := flushBatch(); fErr != nil {
-					if fErr.Error() == "human_takeover" {
-						return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
-					}
-					return e.finishRun(rc, "failed", "exec_sequence failed: "+fErr.Error(), ""), fErr
+				if paused := flushBatch(); paused != nil {
+					return *paused, nil
 				}
 				verdict := config.VerdictAllow
 				if _, oErr := e.worker.OpenURL(ctx, rc.req.WorkerID, protocol.OpenURLRequest{URL: a.Text, Browser: cfg.VM.DefaultBrowser}); oErr != nil {
 					verdict = config.VerdictBlock
 				} else {
+					rc.lastActionTurn = turn
 					rc.awaitPage = true
 					rc.remember(turn, a, nil)
 				}
@@ -674,6 +701,8 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 						tag := strings.ToUpper(strings.TrimSpace(pick))
 						if isTagLike(tag) {
 							batchSteps = append(batchSteps, protocol.ExecStep{Op: "click", Tag: tag})
+							batchSummaries = append(batchSummaries, "locate_visual "+tag)
+							batchMutated = true
 						}
 					}
 				}
@@ -689,25 +718,16 @@ func (e *Engine) loop(ctx context.Context, rc *runContext, startTurn int) (audit
 					SettleMS: a.SettleMS,
 				})
 				if a.Verb != "wait" {
+					batchSummaries = append(batchSummaries, RedactActionSummary(a))
+					batchMutated = true
 					rc.remember(turn, a, target)
 				}
 				e.appendStep(rc, turn, hmap.FrameSeq, protocol.StripURLQuery(hmap.ToolbarURL), branchPath, cfg.Brain.PlannerModel, totalTokens, RedactActionSummary(a), config.VerdictAllow, e.nowFn().Sub(turnStart).Milliseconds())
 			}
 		}
 
-		if len(batchSteps) > 0 {
-			execResp, eErr := e.worker.ExecSequence(ctx, rc.req.WorkerID, protocol.ExecSequenceRequest{
-				FrameSeq:   hmap.FrameSeq,
-				LeaseEpoch: rc.record.LeaseEpoch,
-				Steps:      batchSteps,
-			})
-			if eErr != nil {
-				return e.finishRun(rc, "failed", "exec_sequence failed: "+eErr.Error(), ""), eErr
-			}
-			if execResp.StoppedReason == "human_takeover" {
-				return e.pauseRun(rc, "paused_human", "human takeover preempted execution"), nil
-			}
-			noteStop(execResp, len(batchSteps))
+		if paused := flushBatch(); paused != nil {
+			return *paused, nil
 		}
 	}
 
@@ -876,6 +896,12 @@ func stopReasonHint(reason string) string {
 		return "the screen changed before the steps ran"
 	case "screen_changed":
 		return "the page navigated during the steps"
+	case "focus_changed":
+		return "window focus changed before the step ran"
+	case "geometry_changed":
+		return "the target element moved before the step ran"
+	case "element_disabled":
+		return "the target element is disabled"
 	case "lease_mismatch":
 		return "the desktop lease changed"
 	default:
@@ -883,9 +909,9 @@ func stopReasonHint(reason string) string {
 	}
 }
 
-func formatLegend(toolbarURL, app string, elements []protocol.Element, history []string, readText string) string {
+func formatLegend(frameSeq uint32, toolbarURL, app string, elements []protocol.Element, history []string, readText string, readFrameSeq uint32) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "App: %s | URL: %s\n", app, toolbarURL)
+	fmt.Fprintf(&b, "Observation: frame=%d | App: %s | URL: %s\n", frameSeq, app, toolbarURL)
 	for _, el := range elements {
 		states := ""
 		if len(el.States) > 0 {
@@ -897,7 +923,11 @@ func formatLegend(toolbarURL, app string, elements []protocol.Element, history [
 		fmt.Fprintf(&b, "PreviousActions:\n%s\n", strings.Join(history, "\n"))
 	}
 	if strings.TrimSpace(readText) != "" {
-		fmt.Fprintf(&b, "ReadText:\n%s\n", readText)
+		if readFrameSeq > 0 {
+			fmt.Fprintf(&b, "ReadText (frame=%d):\n%s\n", readFrameSeq, readText)
+		} else {
+			fmt.Fprintf(&b, "ReadText:\n%s\n", readText)
+		}
 	}
 	return b.String()
 }
